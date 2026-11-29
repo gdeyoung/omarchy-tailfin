@@ -95,7 +95,10 @@ access control.
 `qs -p /usr/share/omarchy/shell ipc call gdeyoung.tailfin <verb>` — verbs:
 `open`, `close`, `toggle`, `status`, `tab <name>`, `refresh`,
 `exitnode <host|ip|"">`, `ack <warning>`, `unack`, `ssh <host>`,
-`receive <on|off>`.
+`receive <on|off>`. `status` carries a `probe` block: the last exit code of
+every command the service runs (`-1` = not run yet, `124`/`137` = killed at
+its deadline), the failure and deadline-hit counters since load, and the
+deadlines themselves; `lastError` is the line the panel shows under the hero.
 
 ## Remove
 
@@ -111,10 +114,42 @@ the foundation — Service and Model logic stay close to upstream so fixes flow
 both ways. Tailfin adds the tabs, exit-node sliders, machine actions, Taildrop
 controls, health acknowledgement, and the account switcher.
 
+## Changelog
+
+### v0.7.10
+
+- Every one-shot command now runs under a hard deadline (`Probe.js`,
+  `timeout -k 1`; marketplace review #16029 on a sibling plugin). Every
+  `tailscale` call ran bare behind a `.running` guard, `refreshing` gated the
+  open-poll on the status run finishing, and `busy` (the toggle) summed
+  twelve `.running` flags, so a CLI hung on a daemon that was not answering
+  kept the panel from refreshing until the shell restarted — the 15 s
+  pollWatchdog reaped only three of the probes. A stalled run is TERM'd then
+  KILL'd with its descendants, exits 124/137, its partial output is rejected
+  by the parsers, and the next tick retries. Deadlines: 2 s for
+  `which tailscale`, the receive-service check and `id`; 3 s for
+  `debug prefs`, `exit-node list`, `switch --list` and `exit-node suggest`;
+  5 s for `status --json`, the tick that also runs while tailscaled is still
+  coming up after boot; 8 s for writes (`tailscale down`, `tailscale set`,
+  `systemctl enable|disable --now`); 30 s for `tailscale switch`; 2 min for
+  `tailscale up` (no timeout of its own; it waits for the browser login the
+  plugin opened) and for the pkexec operator prompt. Read deadlines were
+  sized from three timed runs of each command with tailscaled running — all
+  1–9 ms.
+- A run that hit its deadline now says so under the hero ("Status hit its
+  5 s limit") instead of leaving the panel looking merely disconnected; the
+  line clears on the next clean run. Exit codes, failures, deadline hits and
+  the deadlines are in `status` under `probe`; the line itself in
+  `status.lastError`.
+- Tests: `tests/deadline.test.mjs` — wrapper shape, a stalled helper killed
+  with its descendants, partial output rejected by the parsers, every real
+  read command inside its deadline, no bare command left in any QML file,
+  and the exit codes reaching `status.probe`.
+
 ## Development
 
 ```sh
-node --test tests/model.test.js     # model tests (real captured CLI output)
+node --test tests/                # model tests + probe deadline tests (real captured CLI output)
 qmllint -I /usr/share/omarchy/shell Panel.qml Service.qml
 omarchy plugin validate .
 ```

@@ -3,6 +3,7 @@ import Quickshell
 import Quickshell.Io
 import qs.Commons
 import "Model.js" as Model
+import "Probe.js" as Probe
 
 // gdeyoung.tailfin service — stock omarchy.tailscale Service with fork
 // additions (marked): preferences (accept-routes/-dns, shields-up,
@@ -67,6 +68,89 @@ Item {
   readonly property int ackedCount: health.length - visibleHealth.length
   // end fork -----------------------------------------------------------------
 
+  // ---- Probe lifecycle (v0.7.10) ------------------------------------------------
+  // Every one-shot command runs under a hard deadline (Probe.js). Last exit
+  // code per process: 0 = clean, 124/137 = the run hit its deadline. A killed
+  // run keeps the previous sample where the parser guards allow it (a failed
+  // status run resets to "Disconnected", as on any failed run), `running`
+  // clears on process death, so every `.running` guard re-arms by itself, and
+  // the flags set before a run (`refreshing`, `suggesting`, `receiveBusy`,
+  // `switchingAccountId`, `settingExitNodeId`) come down in the same
+  // onExited handlers. A deadline hit also puts a line in lastError, which the
+  // panel shows under the hero until the next clean run clears it.
+  property int whichProbeExit: -1
+  property int statusProbeExit: -1
+  property int prefsProbeExit: -1
+  property int exitListProbeExit: -1
+  property int accountsProbeExit: -1
+  property int suggestProbeExit: -1
+  property int receiveProbeExit: -1
+  property int receiveSetProbeExit: -1
+  property int userIdProbeExit: -1
+  property int actionProbeExit: -1
+  property int switchProbeExit: -1
+  property int loginProbeExit: -1
+  property int exitNodeProbeExit: -1
+  property int operatorProbeExit: -1
+  property int prefSetProbeExit: -1
+  property int probeFailures: 0      // non-zero exits since load
+  property int probeDeadlines: 0     // of those, runs killed at their deadline
+  // What each probe is called in the deadline notice, keyed like Probe.DEADLINE_MS.
+  readonly property var probeNames: ({
+    which: "Install check", status: "Status", prefs: "Preferences", exitList: "Exit node list",
+    accounts: "Connections", suggest: "Exit node suggestion", receive: "Taildrop receive state",
+    receiveSet: "Taildrop receive toggle", userId: "Account name", action: "Tailscale command",
+    switch: "Account switch", login: "Tailscale login", exitNode: "Exit node change",
+    operator: "Tailscale authorization", prefSet: "Preference change"
+  })
+
+  function noteProbeExit(which: string, code: int) {
+    if (which === "which") root.whichProbeExit = code
+    else if (which === "status") root.statusProbeExit = code
+    else if (which === "prefs") root.prefsProbeExit = code
+    else if (which === "exitList") root.exitListProbeExit = code
+    else if (which === "accounts") root.accountsProbeExit = code
+    else if (which === "suggest") root.suggestProbeExit = code
+    else if (which === "receive") root.receiveProbeExit = code
+    else if (which === "receiveSet") root.receiveSetProbeExit = code
+    else if (which === "userId") root.userIdProbeExit = code
+    else if (which === "action") root.actionProbeExit = code
+    else if (which === "switch") root.switchProbeExit = code
+    else if (which === "login") root.loginProbeExit = code
+    else if (which === "exitNode") root.exitNodeProbeExit = code
+    else if (which === "operator") root.operatorProbeExit = code
+    else root.prefSetProbeExit = code
+    if (code !== 0) root.probeFailures++
+    if (code === 124 || code === 137) {
+      root.probeDeadlines++
+      root.lastError = (root.probeNames[which] || which) + " hit its " + Probe.DEADLINE_MS[which] / 1000 + " s limit"
+    }
+  }
+
+  // Panel.qml's status() IPC verb reports this under `probe`.
+  function probeStatus() {
+    return {
+      whichExit: root.whichProbeExit,
+      statusExit: root.statusProbeExit,
+      prefsExit: root.prefsProbeExit,
+      exitListExit: root.exitListProbeExit,
+      accountsExit: root.accountsProbeExit,
+      suggestExit: root.suggestProbeExit,
+      receiveExit: root.receiveProbeExit,
+      receiveSetExit: root.receiveSetProbeExit,
+      userIdExit: root.userIdProbeExit,
+      actionExit: root.actionProbeExit,
+      switchExit: root.switchProbeExit,
+      loginExit: root.loginProbeExit,
+      exitNodeExit: root.exitNodeProbeExit,
+      operatorExit: root.operatorProbeExit,
+      prefSetExit: root.prefSetProbeExit,
+      failures: root.probeFailures,
+      deadlines: root.probeDeadlines,
+      deadlineMs: Probe.DEADLINE_MS
+    }
+  }
+
   readonly property int refreshIntervalSec: intSetting("refreshIntervalSec", 30, 5, 3600)
   Process {
     id: receiveStateProcess
@@ -75,6 +159,7 @@ Item {
     stdout: StdioCollector { id: receiveStateOut; waitForEnd: true; onStreamFinished: root._receiveStateOut = text }
     onExited: function(exitCode) {
       root.receiveActive = String(root._receiveStateOut).trim() === "active"
+      root.noteProbeExit("receive", exitCode)
     }
   }
 
@@ -85,6 +170,7 @@ Item {
     onExited: function(exitCode) {
       root.receiveBusy = false
       root.refreshReceiveState()
+      root.noteProbeExit("receiveSet", exitCode)
     }
   }
 
@@ -234,13 +320,13 @@ Item {
   // Taildrop receive toggle (stock omarchy-tailscale-receive.service)
   function refreshReceiveState() {
     if (!receiveStateProcess.running) {
-      receiveStateProcess.command = ["systemctl", "--user", "is-active", "omarchy-tailscale-receive.service"]
+      receiveStateProcess.command = Probe.wrap(Probe.DEADLINE_MS.receive, ["systemctl", "--user", "is-active", "omarchy-tailscale-receive.service"])
       receiveStateProcess.running = true
     }
   }
 
   function toggleReceive(on) {
-    toggleReceiveProcess.command = ["systemctl", "--user", on ? "enable" : "disable", "--now", "omarchy-tailscale-receive.service"]
+    toggleReceiveProcess.command = Probe.wrap(Probe.DEADLINE_MS.receiveSet, ["systemctl", "--user", on ? "enable" : "disable", "--now", "omarchy-tailscale-receive.service"])
     toggleReceiveProcess.running = true
   }
 
@@ -258,7 +344,7 @@ Item {
     }
     if (!whichProcess.running) {
       refreshing = true
-      whichProcess.command = ["which", "tailscale"]
+      whichProcess.command = Probe.wrap(Probe.DEADLINE_MS.which, ["which", "tailscale"])
       whichProcess.running = true
     }
   }
@@ -271,7 +357,7 @@ Item {
       _statusOutput = ""
       _statusError = ""
       refreshing = true
-      statusProcess.command = ["tailscale", "status", "--json"]
+      statusProcess.command = Probe.wrap(Probe.DEADLINE_MS.status, ["tailscale", "status", "--json"])
       statusProcess.running = true
       launched = true
     }
@@ -279,7 +365,7 @@ Item {
     if (!prefsProcess.running) {
       _prefsOutput = ""
       _prefsError = ""
-      prefsProcess.command = ["tailscale", "debug", "prefs"]
+      prefsProcess.command = Probe.wrap(Probe.DEADLINE_MS.prefs, ["tailscale", "debug", "prefs"])
       prefsProcess.running = true
       launched = true
     }
@@ -287,7 +373,7 @@ Item {
     if (!mullvadExitNodesProcess.running) {
       _mullvadExitNodesOutput = ""
       _mullvadExitNodesError = ""
-      mullvadExitNodesProcess.command = ["tailscale", "exit-node", "list"]
+      mullvadExitNodesProcess.command = Probe.wrap(Probe.DEADLINE_MS.exitList, ["tailscale", "exit-node", "list"])
       mullvadExitNodesProcess.running = true
       launched = true
     }
@@ -297,7 +383,7 @@ Item {
       _accountsOutput = ""
       _accountsError = ""
       _lastAccountsRefreshMs = now
-      accountsProcess.command = ["tailscale", "switch", "--list", "--json"]
+      accountsProcess.command = Probe.wrap(Probe.DEADLINE_MS.accounts, ["tailscale", "switch", "--list", "--json"])
       accountsProcess.running = true
       launched = true
     }
@@ -435,7 +521,10 @@ Item {
     _loginInProgress = needsLogin
     _loginUrlOpened = false
     _preLoginAuthUrl = authUrl
-    loginProcess.command = plan.command
+    // `tailscale up` has no timeout of its own (blocks forever waiting for
+    // Running); the browser login is the plugin's and belongs to tailscaled,
+    // so the CLI dying at its limit cancels nothing.
+    loginProcess.command = Probe.wrap(Probe.DEADLINE_MS.login, plan.command)
     loginProcess.running = true
     if (needsLogin) loginTimeoutTimer.restart()
   }
@@ -446,7 +535,7 @@ Item {
     _switchOutput = ""
     _switchError = ""
     switchingAccountId = accountId
-    switchProcess.command = ["tailscale", "switch", accountId]
+    switchProcess.command = Probe.wrap(Probe.DEADLINE_MS.switch, ["tailscale", "switch", accountId])
     switchProcess.running = true
   }
 
@@ -467,7 +556,7 @@ Item {
     _exitNodeOutput = ""
     _exitNodeError = ""
     settingExitNodeId = String(peer.id || "")
-    exitNodeProcess.command = ["tailscale", "set", "--exit-node=" + target]
+    exitNodeProcess.command = Probe.wrap(Probe.DEADLINE_MS.exitNode, ["tailscale", "set", "--exit-node=" + target])
     exitNodeProcess.running = true
   }
 
@@ -478,7 +567,7 @@ Item {
     _exitNodeOutput = ""
     _exitNodeError = ""
     settingExitNodeId = target === "" ? "none" : "host:" + target
-    exitNodeProcess.command = ["tailscale", "set", "--exit-node=" + target]
+    exitNodeProcess.command = Probe.wrap(Probe.DEADLINE_MS.exitNode, ["tailscale", "set", "--exit-node=" + target])
     exitNodeProcess.running = true
   }
 
@@ -505,7 +594,7 @@ Item {
       // Resolve the real UID's name in the user session before doing anything
       // privileged; the authorize button re-fires on the next panel open.
       if (!userIdProcess.running) {
-        userIdProcess.command = ["/usr/bin/id", "-un"]
+        userIdProcess.command = Probe.wrap(Probe.DEADLINE_MS.userId, ["/usr/bin/id", "-un"])
         userIdProcess.running = true
       }
       return
@@ -515,8 +604,9 @@ Item {
     actionStatus = "Authorizing Tailscale operator..."
     // Privilege boundary: fixed root-owned executable paths, no shell, and the
     // operator account was resolved + validated in the user session and is
-    // passed as a direct argv element.
-    operatorProcess.command = ["/usr/bin/pkexec", "/usr/bin/tailscale", "set", "--operator=" + operatorUser]
+    // passed as a direct argv element. The deadline leaves time to answer the
+    // password prompt.
+    operatorProcess.command = Probe.wrap(Probe.DEADLINE_MS.operator, ["/usr/bin/pkexec", "/usr/bin/tailscale", "set", "--operator=" + operatorUser])
     operatorProcess.running = true
   }
 
@@ -525,7 +615,7 @@ Item {
     _actionOutput = ""
     _actionError = ""
     actionStatus = label || ""
-    actionProcess.command = command
+    actionProcess.command = Probe.wrap(Probe.DEADLINE_MS.action, command)
     actionProcess.running = true
   }
 
@@ -631,6 +721,7 @@ Item {
         root.refreshing = false
         root.resetUnavailable("Not installed")
       }
+      root.noteProbeExit("which", exitCode)
     }
   }
 
@@ -649,6 +740,7 @@ Item {
         root.resetUnavailable("Disconnected")
         root.lastError = stderr.trim()
       }
+      root.noteProbeExit("status", exitCode)
     }
   }
 
@@ -671,6 +763,7 @@ Item {
           root.lastError = elideStatus(stderr || stdout || "Could not list Tailscale connections")
         }
       }
+      root.noteProbeExit("accounts", exitCode)
     }
   }
 
@@ -684,6 +777,7 @@ Item {
       var stdout = String(mullvadExitNodesStdout.text || root._mullvadExitNodesOutput || "")
       if (exitCode === 0) root.parseMullvadExitNodes(stdout)
       else root.parseMullvadExitNodes("")
+      root.noteProbeExit("exitList", exitCode)
     }
   }
 
@@ -705,6 +799,7 @@ Item {
         root.lastError = ""
         root.actionStatus = ""
       }
+      root.noteProbeExit("action", exitCode)
       delayedRefresh.restart()
     }
   }
@@ -728,6 +823,7 @@ Item {
         root.lastError = ""
         root.actionStatus = ""
       }
+      root.noteProbeExit("login", exitCode)
       delayedRefresh.restart()
     }
   }
@@ -751,6 +847,7 @@ Item {
         root._lastAccountsRefreshMs = 0
       }
       root.switchingAccountId = ""
+      root.noteProbeExit("switch", exitCode)
       delayedRefresh.restart()
     }
   }
@@ -773,6 +870,7 @@ Item {
         root.actionStatus = ""
       }
       root.settingExitNodeId = ""
+      root.noteProbeExit("exitNode", exitCode)
       delayedRefresh.restart()
     }
   }
@@ -787,6 +885,7 @@ Item {
         root.lastError = "Could not resolve the current account name"
         root.actionStatus = root.lastError
       }
+      root.noteProbeExit("userId", exitCode)
     }
   }
 
@@ -810,6 +909,7 @@ Item {
         actionStatusTimer.restart()
         root._lastAccountsRefreshMs = 0
       }
+      root.noteProbeExit("operator", exitCode)
       delayedRefresh.restart()
     }
   }
@@ -825,7 +925,7 @@ Item {
     if (!installed || !running || prefSetProcess.running) return
     _prefSetOutput = ""
     _prefSetError = ""
-    prefSetProcess.command = ["tailscale", "set", flag + "=" + (value ? "true" : "false")]
+    prefSetProcess.command = Probe.wrap(Probe.DEADLINE_MS.prefSet, ["tailscale", "set", flag + "=" + (value ? "true" : "false")])
     prefSetProcess.running = true
   }
 
@@ -854,7 +954,7 @@ Item {
     _suggestOutput = ""
     _suggestError = ""
     suggesting = true
-    suggestProcess.command = ["tailscale", "exit-node", "suggest"]
+    suggestProcess.command = Probe.wrap(Probe.DEADLINE_MS.suggest, ["tailscale", "exit-node", "suggest"])
     suggestProcess.running = true
   }
 
@@ -877,6 +977,7 @@ Item {
       }
       // Non-zero or unparseable: leave last-known prefs; prefsOk stays as-is
       // after first success (a transient failure shouldn't blank the panel).
+      root.noteProbeExit("prefs", exitCode)
     }
   }
 
@@ -893,6 +994,7 @@ Item {
       } else {
         root.suggestedExitNode = ""
       }
+      root.noteProbeExit("suggest", exitCode)
     }
   }
 
@@ -919,6 +1021,7 @@ Item {
         root.lastError = ""
         root.actionStatus = ""
       }
+      root.noteProbeExit("prefSet", exitCode)
       delayedRefresh.restart()
     }
   }

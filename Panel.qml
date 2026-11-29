@@ -234,7 +234,14 @@ Panel {
         peerQuery: root.peerQuery,
         filteredOnline: root.filteredOnline.length,
         filteredOffline: root.filteredOffline.length,
-        offlineOpen: root.offlineOpen
+        offlineOpen: root.offlineOpen,
+        // The line the panel shows under the hero (action status or last error);
+        // a probe killed at its deadline puts "X hit its N s limit" here.
+        lastError: tailscale.lastError,
+        // Probe lifecycle (v0.7.10): last exit code per process (-1 = not run
+        // yet; 124/137 = killed at its deadline), failures and deadline hits
+        // since load, and the deadlines themselves.
+        probe: tailscale.probeStatus()
       })
     }
   }
