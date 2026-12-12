@@ -417,6 +417,17 @@ function statusRunAction(exitCode, stdout, emptyStreak) {
   return (Number(emptyStreak) || 0) + 1 >= MAX_EMPTY_STATUS_STREAK ? "parse" : "keep"
 }
 
+// Append `chunk` to `text` unless that would pass `maxChars` (v0.7.12,
+// marketplace review #16201). Pure, so the budget is unit-tested without
+// QML. Returns the text to keep and whether the budget is gone; a chunk that
+// would cross the budget is dropped whole — it is never parsed.
+function appendBounded(text, chunk, maxChars) {
+  var current = String(text || "")
+  var next = String(chunk || "")
+  if (current.length + next.length > maxChars) return { text: current, over: true }
+  return { text: current + next, over: false }
+}
+
 // parsePrefs — tailscale debug prefs (unprivileged on every version probed).
 // Returns the four preference switches the panel exposes plus the active
 // exit node identity. Operator state is NOT here: 1.102.3's prefs carry no
@@ -537,6 +548,7 @@ if (typeof module !== "undefined") {
     parseStatusPlus: parseStatusPlus,
     statusRunAction: statusRunAction,
     MAX_EMPTY_STATUS_STREAK: MAX_EMPTY_STATUS_STREAK,
+    appendBounded: appendBounded,
     parsePrefs: parsePrefs,
     parseSuggest: parseSuggest,
     filterPeers: filterPeers,

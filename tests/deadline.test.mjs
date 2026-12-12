@@ -18,10 +18,11 @@
 //   4. the real read commands finish far inside their deadlines,
 //   5. every Process notes its exit code, the busy flags come down on every
 //      exit path, and status() carries the probe block.
-// No producer cap: there is no producer script. Every command is the
-// `tailscale` CLI (JSON, or the fixed-column exit-node table), `systemctl`,
-// `which` or `id`, and each output is bounded by the tailnet it describes
-// (status ~1.5 kB per peer, 68 kB for 45 peers here) or is a single line.
+// No producer cap: there is none here — every command is the `tailscale` CLI
+// (JSON, or the fixed-column exit-node table), `systemctl`, `which` or `id`.
+// What a run may collect before it is stopped is bounded instead, per
+// stream, since v0.7.12 (marketplace review #16201): see
+// tests/output-cap.test.mjs and BoundedStdio.qml.
 // Run: node --test tests/deadline.test.mjs
 import { test } from "node:test";
 import assert from "node:assert/strict";

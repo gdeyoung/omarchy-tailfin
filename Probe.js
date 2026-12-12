@@ -57,6 +57,28 @@ var DEADLINE_MS = {
   prefSet: 8000     // tailscale set <pref> — a write
 }
 
+// v0.7.12, marketplace review #16201: the deadlines above bound runtime
+// alone, so a run that printed without end could still exhaust memory before
+// its deadline. Every output stream now also has a character budget
+// (BoundedStdio.qml watches the stream while the run is going): a stream that
+// passes it stops its run at once — SIGTERM to the timeout wrapper, which
+// forwards it and SIGKILLs the group a second later, the same reap the
+// deadline performs. An over-budget run is never parsed, counts as a failure
+// and says why in lastError.
+//
+// Sized from the reference machine: `status --json` is 68 kB for 45 peers
+// (about 1.5 kB per peer), so 8 Mi characters leaves room for roughly 5,500
+// peers. The other JSON streams (prefs, exit-node list, account list) are
+// under 2 kB here. stderr is diagnostics only and is never parsed. `id -un`
+// is one short line.
+var MAX_CHARS = {
+  status: 8 * 1024 * 1024, // tailscale status --json — stdout
+  default: 2 * 1024 * 1024, // every other stdout stream
+  stderr: 64 * 1024,        // every stderr stream
+  login: 64 * 1024,         // tailscale up — a login URL and a few status lines
+  userId: 256               // /usr/bin/id -un
+}
+
 // [timeout, -k, 1, <seconds>, argv…]. The deadline rounds UP to whole seconds.
 function wrap(deadlineMs, argv) {
   var out = [TIMEOUT, "-k", String(KILL_AFTER_S), String(Math.ceil(deadlineMs / 1000))]
