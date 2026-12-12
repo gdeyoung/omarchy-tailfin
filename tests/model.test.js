@@ -269,3 +269,21 @@ test("peer copy options build in stable order", () => {
   if (peer.TailscaleIPs.length) options.push({ kind: "ip", label: peer.TailscaleIPs[0] })
   assert.deepEqual(options, expected)
 })
+
+// ---- empty status output (PR #1 + the streak cap) --------------------------
+
+test("a clean exit with no status output keeps the last sample, up to the cap", () => {
+  // onExited ran before the stdout collector delivered: not a dead daemon.
+  assert.equal(Model.statusRunAction(0, "", 0), "keep")
+  assert.equal(Model.statusRunAction(0, "  \n", 1), "keep")
+  // An empty streak that reaches the cap is believed: handled as before.
+  assert.equal(Model.MAX_EMPTY_STATUS_STREAK, 3)
+  assert.equal(Model.statusRunAction(0, "", 2), "parse")
+  assert.equal(Model.statusRunAction(0, "", 99), "parse")
+  // Output is parsed at any streak; a failed run is a failure with or without output.
+  assert.equal(Model.statusRunAction(0, "{}", 99), "parse")
+  assert.equal(Model.statusRunAction(1, "", 0), "fail")
+  assert.equal(Model.statusRunAction(124, '{"BackendState":"Running"}', 0), "fail")
+  // No streak recorded yet (first run after load).
+  assert.equal(Model.statusRunAction(0, undefined, undefined), "keep")
+})

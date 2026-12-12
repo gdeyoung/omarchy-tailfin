@@ -80,6 +80,7 @@ Item {
   // panel shows under the hero until the next clean run clears it.
   property int whichProbeExit: -1
   property int statusProbeExit: -1
+  property int statusEmptyStreak: 0 // clean-exit-but-empty status runs in a row (Model.statusRunAction)
   property int prefsProbeExit: -1
   property int exitListProbeExit: -1
   property int accountsProbeExit: -1
@@ -738,12 +739,20 @@ Item {
       // A clean exit with no output means onExited ran before the collector
       // delivered stdout, not that tailscaled is down. Flipping to
       // "Disconnected" here made the bar flicker; keep the last state and
-      // re-poll instead.
-      if (exitCode === 0 && stdout.trim() === "") {
-        console.warn("tailscale", "empty status output; keeping last state")
+      // re-poll instead. (PR #1.) Bounded by Model.statusRunAction: after
+      // MAX_EMPTY_STATUS_STREAK empty runs in a row the output is believed and
+      // handled as before, so a CLI that prints nothing can neither hold a
+      // stale "connected" state nor keep the 600 ms re-poll going.
+      var action = Model.statusRunAction(exitCode, stdout, root.statusEmptyStreak)
+      if (action === "keep") {
+        root.statusEmptyStreak += 1
+        console.warn("tailscale", "empty status output; keeping last state ("
+                     + root.statusEmptyStreak + "/" + Model.MAX_EMPTY_STATUS_STREAK + ")")
+        root.noteProbeExit("status", exitCode)
         delayedRefresh.restart()
         return
       }
+      root.statusEmptyStreak = 0
       if (exitCode === 0) root.parseStatus(stdout)
       else {
         console.warn("tailscale", "status exited " + exitCode + ": " + stderr.trim())

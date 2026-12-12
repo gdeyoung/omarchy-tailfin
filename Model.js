@@ -400,6 +400,23 @@ function parseStatusPlus(raw) {
   }
 }
 
+// How many clean-exit-but-empty `tailscale status --json` runs in a row are
+// treated as a collector race (keep the last sample, re-poll shortly) before
+// the empty output is believed and handled as "Disconnected".
+var MAX_EMPTY_STATUS_STREAK = 3
+
+// What the status process's onExited does with a run. Pure, so the choice is
+// unit-tested without QML.
+//   "fail"  non-zero exit (including a deadline kill) — the run failed
+//   "keep"  exit 0 with no output, streak below the cap: onExited ran before
+//           the stdout collector delivered; keep the last sample and re-poll
+//   "parse" exit 0 with output — or an empty streak that has reached the cap
+function statusRunAction(exitCode, stdout, emptyStreak) {
+  if (exitCode !== 0) return "fail"
+  if (String(stdout || "").trim() !== "") return "parse"
+  return (Number(emptyStreak) || 0) + 1 >= MAX_EMPTY_STATUS_STREAK ? "parse" : "keep"
+}
+
 // parsePrefs — tailscale debug prefs (unprivileged on every version probed).
 // Returns the four preference switches the panel exposes plus the active
 // exit node identity. Operator state is NOT here: 1.102.3's prefs carry no
@@ -518,6 +535,8 @@ if (typeof module !== "undefined") {
     healthList: healthList,
     peerPlusFromStatus: peerPlusFromStatus,
     parseStatusPlus: parseStatusPlus,
+    statusRunAction: statusRunAction,
+    MAX_EMPTY_STATUS_STREAK: MAX_EMPTY_STATUS_STREAK,
     parsePrefs: parsePrefs,
     parseSuggest: parseSuggest,
     filterPeers: filterPeers,
