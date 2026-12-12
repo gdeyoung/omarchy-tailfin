@@ -59,8 +59,12 @@ real machine names, IP addresses, or tailnet identifiers.
 
 ## Install
 
-Requires the `tailscale` CLI on PATH (`pacman -S tailscale`); `wl-copy` for
-copy actions.
+**Manual setup — Tailfin reads Tailscale; it does not install or start it.**
+It needs the `tailscale` CLI and the `tailscaled` system service running;
+`wl-copy` is needed for copy actions. On Omarchy the Tailscale entry in the
+Omarchy menu sets all of that up (`omarchy-install-service-tailscale`: installs
+the package, enables `tailscaled`, sets operator mode — one password prompt).
+Elsewhere: `sudo pacman -S tailscale && sudo systemctl enable --now tailscaled`.
 
 ```sh
 omarchy plugin add https://github.com/gdeyoung/omarchy-tailfin.git --enable
@@ -141,13 +145,19 @@ controls, health acknowledgement, and the account switcher.
   service: a 24 MB `status` flood took the shell's peak resident size from
   101 MB to 316 MB on v0.7.11; v0.7.12 stopped the run 0.8 s after it began
   and peaked at 159 MB, then reported the stop and recovered on the next run.
-- The poll watchdog no longer stops a healthy poll. It is armed when a
-  refresh launches status, the exit-node list or the account list, and fires
-  15 s later; it used to stop whatever was running then, which at a 5 s
-  refresh interval is usually a later poll — exit 15 and "Disconnected" until
-  the next tick (seen on the real bar during this release's live check). It
-  now stops only the runs it was armed over, watches a later run in its own
-  turn, and logs a line whenever it stops something.
+- The poll watchdog no longer stops a run it was not armed over. It is armed
+  when a refresh launches status, the exit-node list or the account list, and
+  fires 15 s later; it used to stop whatever was running then, which is
+  usually not the run it was armed over: a refresh launched inside those 15 s
+  (seen on the real bar during this release's live check — the over-budget
+  run was stopped before its budget could judge it: exit 15, no budget line),
+  or at a short refresh interval a later poll. It now stops only the runs it
+  was armed over, watches a later run in its own turn, and logs a line
+  whenever it stops something.
+- README: the Install section states the manual setup the plugin relies on
+  (the `tailscale` CLI and a running `tailscaled`), which the marketplace
+  records separately from installation (review #17999).
+
 - Tests: `tests/output-cap.test.mjs` — the budgets, every stream the service
   declares is a bounded collector wired to its own Process and probe key, no
   handler reads the engine's unbounded buffer, the login buffers, and the
