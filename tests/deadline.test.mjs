@@ -17,11 +17,13 @@
 //      and its partial output is rejected by Model's parse guards,
 //   4. the real read commands finish far inside their deadlines,
 //   5. every Process notes its exit code, the busy flags come down on every
-//      exit path, and status() carries the probe block.
-// No producer cap: there is no producer script. Every command is the
-// `tailscale` CLI (JSON, or the fixed-column exit-node table), `systemctl`,
-// `which` or `id`, and each output is bounded by the tailnet it describes
-// (status ~1.5 kB per peer, 68 kB for 45 peers here) or is a single line.
+//      exit path, and status() carries the probe block,
+//   6. the poll watchdog stops only the runs it was armed over (v0.7.12).
+// No producer cap: there is none here — every command is the `tailscale` CLI
+// (JSON, or the fixed-column exit-node table), `systemctl`, `which` or `id`.
+// What a run may collect before it is stopped is bounded instead, per
+// stream, since v0.7.12 (marketplace review #16201): see
+// tests/output-cap.test.mjs and BoundedStdio.qml.
 // Run: node --test tests/deadline.test.mjs
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -321,4 +323,43 @@ test("status() carries the probe block: exit codes, failures, deadlines, deadlin
   assert.match(panelQml, /probe: tailscale\.probeStatus\(\)/);
   // and the line the panel shows, so a live check can read the notice back
   assert.match(panelQml, /lastError: tailscale\.lastError/);
+});
+
+// --- the poll watchdog (v0.7.12) -------------------------------------------------
+test("Probe.watchdogVerdict: a poll is stopped only if it is the launch the watchdog was armed over", () => {
+  assert.equal(Probe.watchdogVerdict(4, 4, true), "stop", "launched before the arming and still going: it has had its 15 s");
+  assert.equal(Probe.watchdogVerdict(4, 5, true), "watch", "launched after the arming: not this watchdog's run");
+  assert.equal(Probe.watchdogVerdict(4, 4, false), "idle");
+  assert.equal(Probe.watchdogVerdict(4, 5, false), "idle", "a later run that already finished needs nothing");
+  assert.equal(Probe.watchdogVerdict(-1, 0, true), "watch", "never armed for this poll: watch it");
+});
+
+test("pollWatchdog stops only the runs it was armed over, and watches a later run in its own turn", () => {
+  const polled = [["statusProcess", "status"], ["mullvadExitNodesProcess", "exitList"], ["accountsProcess", "accounts"]];
+  for (const [proc, key] of polled) {
+    // every launch is counted, so the watchdog can tell one run from the next
+    assert.match(serviceQml, new RegExp(`root\\.${key}LaunchGen \\+= 1\\n\\s+${proc}\\.running = true`), `${proc}: its launch is not counted`);
+    assert.equal(serviceQml.split(`${proc}.running = true`).length - 1, 1, `${proc}: expected one launch site`);
+    assert.match(serviceQml, new RegExp(`property int ${key}LaunchGen: 0`));
+    assert.match(serviceQml, new RegExp(`property int ${key}WatchGen: -1`));
+  }
+  const armAt = serviceQml.indexOf("function armPollWatchdog(");
+  assert.ok(armAt >= 0, "no armPollWatchdog");
+  const arm = serviceQml.slice(armAt, serviceQml.indexOf("\n  }\n", armAt));
+  for (const [_, key] of polled) {
+    assert.match(arm, new RegExp(`^\\s+${key}WatchGen = ${key}LaunchGen$`, "m"), `armPollWatchdog: does not record the ${key} launch`);
+  }
+  assert.match(arm, /pollWatchdog\.start\(\)/);
+  assert.match(serviceQml, /if \(launched && !pollWatchdog\.running\) root\.armPollWatchdog\(\)/);
+  // The trigger asks the verdict for each poll, and stops nothing on a bare `.running`.
+  const at = serviceQml.indexOf("id: pollWatchdog");
+  assert.ok(at >= 0, "no pollWatchdog");
+  const trigger = serviceQml.slice(at, serviceQml.indexOf("\n  }\n", at));
+  for (const [proc, key] of polled) {
+    assert.match(trigger, new RegExp(`Probe\\.watchdogVerdict\\(root\\.${key}WatchGen, root\\.${key}LaunchGen, ${proc}\\.running\\)`), `${proc}: the watchdog does not ask whether this run is its own`);
+    assert.match(trigger, new RegExp(`verdict === "stop"[\\s\\S]*?console\\.warn\\("tailscale", "[^"]*"\\)\\n\\s+${proc}\\.running = false`), `${proc}: a stop is not logged and performed`);
+    assert.match(trigger, new RegExp(`root\\.${key}WatchGen = root\\.${key}LaunchGen\\n\\s+again = true`), `${proc}: a later run is not watched in its own turn`);
+  }
+  assert.doesNotMatch(trigger, /if \(\w+\.running\) \w+\.running = false/, "the watchdog must not stop whatever happens to be running");
+  assert.match(trigger, /if \(again\) pollWatchdog\.start\(\)/);
 });

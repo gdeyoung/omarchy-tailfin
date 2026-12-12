@@ -8,6 +8,11 @@ import "Probe.js" as Probe
 // gdeyoung.tailfin service — stock omarchy.tailscale Service with fork
 // additions (marked): preferences (accept-routes/-dns, shields-up,
 // allow-lan-access), exit-node suggest, health warnings, online counts.
+//
+// v0.7.10: every one-shot command runs under a Probe.js deadline.
+// v0.7.12: every output stream has a budget too (BoundedStdio,
+// Probe.MAX_CHARS) — a deadline bounds runtime alone, so a run that
+// printed without end could still exhaust memory before it fired.
 Item {
   id: root
 
@@ -96,6 +101,10 @@ Item {
   property int prefSetProbeExit: -1
   property int probeFailures: 0      // non-zero exits since load
   property int probeDeadlines: 0     // of those, runs killed at their deadline
+  property int probeOverBudgets: 0  // of those, runs stopped for printing past their output budget
+  // Which run is being stopped for going over its budget, keyed like
+  // Probe.DEADLINE_MS. Set by abortRun, settled by noteProbeExit.
+  property var _overBudget: ({})
   // What each probe is called in the deadline notice, keyed like Probe.DEADLINE_MS.
   readonly property var probeNames: ({
     which: "Install check", status: "Status", prefs: "Preferences", exitList: "Exit node list",
@@ -121,11 +130,35 @@ Item {
     else if (which === "exitNode") root.exitNodeProbeExit = code
     else if (which === "operator") root.operatorProbeExit = code
     else root.prefSetProbeExit = code
-    if (code !== 0) root.probeFailures++
+    // v0.7.12: a run stopped for printing past its output budget is a
+    // failure whatever its exit code, and says so instead of a deadline line.
+    var overBudget = root._overBudget[which] === true
+    if (overBudget) delete root._overBudget[which]
+    if (code !== 0 || overBudget) root.probeFailures++
     if (code === 124 || code === 137) {
       root.probeDeadlines++
       root.lastError = (root.probeNames[which] || which) + " hit its " + Probe.DEADLINE_MS[which] / 1000 + " s limit"
     }
+    if (overBudget) {
+      root.probeOverBudgets++
+      root.lastError = (root.probeNames[which] || which) + " printed more than its output budget and was stopped"
+    }
+  }
+
+  // v0.7.12, marketplace review #16201: a stream that went over its budget
+  // (BoundedStdio) ends its run here instead of at its deadline. SIGTERM goes
+  // to the timeout wrapper, which forwards it to the command's whole process
+  // group and SIGKILLs the group a second later — the same reap the deadline
+  // performs, one signal earlier. The wrapper exits by itself, so `running`
+  // clears and every guard re-arms. The run's output is discarded: it is
+  // never parsed, it counts as a failure and lastError says why.
+  function abortRun(proc, which) {
+    if (_overBudget[which]) return
+    _overBudget[which] = true
+    console.warn("tailscale", (probeNames[which] || which) + " printed past its output budget; stopping the run")
+    // Already finished (a short burst just past the budget): nothing to stop.
+    if (!proc.running) return
+    Quickshell.execDetached(["/usr/bin/kill", "-TERM", String(proc.processId)])
   }
 
   // Panel.qml's status() IPC verb reports this under `probe`.
@@ -148,7 +181,9 @@ Item {
       prefSetExit: root.prefSetProbeExit,
       failures: root.probeFailures,
       deadlines: root.probeDeadlines,
-      deadlineMs: Probe.DEADLINE_MS
+      deadlineMs: Probe.DEADLINE_MS,
+      overBudgets: root.probeOverBudgets,
+      maxChars: Probe.MAX_CHARS
     }
   }
 
@@ -157,9 +192,14 @@ Item {
     id: receiveStateProcess
     running: false
     command: []
-    stdout: StdioCollector { id: receiveStateOut; waitForEnd: true; onStreamFinished: root._receiveStateOut = text }
+    stdout: BoundedStdio {
+      id: receiveStateOut
+      proc: receiveStateProcess
+      maxChars: Probe.MAX_CHARS.default
+      onBudgetExceeded: root.abortRun(receiveStateProcess, "receive")
+    }
     onExited: function(exitCode) {
-      root.receiveActive = String(root._receiveStateOut).trim() === "active"
+      root.receiveActive = receiveStateOut.output.trim() === "active"
       root.noteProbeExit("receive", exitCode)
     }
   }
@@ -188,32 +228,12 @@ Item {
   }
   property string operatorUserRaw: ""
 
-  property string _statusOutput: ""
-  property string _statusError: ""
-  property string _accountsOutput: ""
-  property string _accountsError: ""
-  property string _mullvadExitNodesOutput: ""
-  property string _mullvadExitNodesError: ""
-  property string _actionOutput: ""
-  property string _actionError: ""
   property string _loginOutput: ""
   property string _loginError: ""
   property bool _loginInProgress: false
   property bool _loginUrlOpened: false
   property string _preLoginAuthUrl: ""
   property double _lastAccountsRefreshMs: 0
-  property string _switchOutput: ""
-  property string _switchError: ""
-  property string _exitNodeOutput: ""
-  property string _exitNodeError: ""
-  property string _operatorOutput: ""
-  property string _operatorError: ""
-  property string _prefsOutput: ""
-  property string _prefsError: ""
-  property string _suggestOutput: ""
-  property string _suggestError: ""
-  property string _prefSetOutput: ""
-  property string _prefSetError: ""
 
   function setting(name, fallback) {
     var value = settings ? settings[name] : undefined
@@ -355,36 +375,31 @@ Item {
     refreshReceiveState()
     var launched = false
     if (!statusProcess.running) {
-      _statusOutput = ""
-      _statusError = ""
       refreshing = true
       statusProcess.command = Probe.wrap(Probe.DEADLINE_MS.status, ["tailscale", "status", "--json"])
+      root.statusLaunchGen += 1
       statusProcess.running = true
       launched = true
     }
     // fork: preferences ride along on every refresh (unprivileged, ~10ms)
     if (!prefsProcess.running) {
-      _prefsOutput = ""
-      _prefsError = ""
       prefsProcess.command = Probe.wrap(Probe.DEADLINE_MS.prefs, ["tailscale", "debug", "prefs"])
       prefsProcess.running = true
       launched = true
     }
     // end fork
     if (!mullvadExitNodesProcess.running) {
-      _mullvadExitNodesOutput = ""
-      _mullvadExitNodesError = ""
       mullvadExitNodesProcess.command = Probe.wrap(Probe.DEADLINE_MS.exitList, ["tailscale", "exit-node", "list"])
+      root.exitListLaunchGen += 1
       mullvadExitNodesProcess.running = true
       launched = true
     }
     var now = Date.now()
     var shouldRefreshAccounts = forceAccounts === true || accounts.length === 0 || now - _lastAccountsRefreshMs > 60000
     if (shouldRefreshAccounts && !accountsProcess.running) {
-      _accountsOutput = ""
-      _accountsError = ""
       _lastAccountsRefreshMs = now
       accountsProcess.command = Probe.wrap(Probe.DEADLINE_MS.accounts, ["tailscale", "switch", "--list", "--json"])
+      root.accountsLaunchGen += 1
       accountsProcess.running = true
       launched = true
     }
@@ -392,7 +407,18 @@ Item {
     // Restarting it every refresh pushes the deadline out ahead of a hung
     // process forever once the refresh interval is shorter than the timeout,
     // and refreshIntervalSec goes down to five seconds.
-    if (launched && !pollWatchdog.running) pollWatchdog.start()
+    if (launched && !pollWatchdog.running) root.armPollWatchdog()
+  }
+
+  // v0.7.12: remember which launches this arming is for. pollWatchdog fires
+  // 15 s after it is armed, whatever is going by then, and at a 5 s refresh
+  // interval that is usually a later, healthy poll: it used to stop that one
+  // instead (exit 15, "Disconnected" until the next tick).
+  function armPollWatchdog() {
+    statusWatchGen = statusLaunchGen
+    exitListWatchGen = exitListLaunchGen
+    accountsWatchGen = accountsLaunchGen
+    pollWatchdog.start()
   }
 
   function elideStatus(text) {
@@ -533,8 +559,6 @@ Item {
   function switchAccount(id) {
     var accountId = String(id || "")
     if (!installed || accountId === "" || accountId === selectedAccountId || switchProcess.running) return
-    _switchOutput = ""
-    _switchError = ""
     switchingAccountId = accountId
     switchProcess.command = Probe.wrap(Probe.DEADLINE_MS.switch, ["tailscale", "switch", accountId])
     switchProcess.running = true
@@ -554,8 +578,6 @@ Item {
     var active = peer.ExitNode === true
     var target = active ? "" : exitNodeTarget(peer)
     if (!active && target === "") return
-    _exitNodeOutput = ""
-    _exitNodeError = ""
     settingExitNodeId = String(peer.id || "")
     exitNodeProcess.command = Probe.wrap(Probe.DEADLINE_MS.exitNode, ["tailscale", "set", "--exit-node=" + target])
     exitNodeProcess.running = true
@@ -565,8 +587,6 @@ Item {
   // verbatim; empty string clears the exit node.
   function setExitNodeHost(target) {
     if (!installed || !running || exitNodeProcess.running) return
-    _exitNodeOutput = ""
-    _exitNodeError = ""
     settingExitNodeId = target === "" ? "none" : "host:" + target
     exitNodeProcess.command = Probe.wrap(Probe.DEADLINE_MS.exitNode, ["tailscale", "set", "--exit-node=" + target])
     exitNodeProcess.running = true
@@ -600,8 +620,6 @@ Item {
       }
       return
     }
-    _operatorOutput = ""
-    _operatorError = ""
     actionStatus = "Authorizing Tailscale operator..."
     // Privilege boundary: fixed root-owned executable paths, no shell, and the
     // operator account was resolved + validated in the user session and is
@@ -613,8 +631,6 @@ Item {
 
   function runAction(command, label) {
     if (actionProcess.running) return
-    _actionOutput = ""
-    _actionError = ""
     actionStatus = label || ""
     actionProcess.command = Probe.wrap(Probe.DEADLINE_MS.action, command)
     actionProcess.running = true
@@ -636,10 +652,18 @@ Item {
     return false
   }
 
+  // v0.7.12: both buffers are capped (Model.appendBounded). A login that
+  // prints past its budget is stopped like any other over-budget run; the
+  // auth link is the first line, long before the cap.
   function handleLoginOutput(data, isError) {
     var text = String(data || "")
-    if (isError) _loginError += text + "\n"
-    else _loginOutput += text + "\n"
+    var kept = Model.appendBounded(isError ? _loginError : _loginOutput, text + "\n", Probe.MAX_CHARS.login)
+    if (isError) _loginError = kept.text
+    else _loginOutput = kept.text
+    if (kept.over) {
+      abortRun(loginProcess, "login")
+      return
+    }
     if (_loginInProgress && !_loginUrlOpened) openAuthUrlFrom(text, false)
   }
 
@@ -675,19 +699,54 @@ Item {
     onTriggered: root.refresh()
   }
 
+  // How many times each polled command has been launched, and the launch
+  // pollWatchdog was armed over (see armPollWatchdog).
+  property int statusLaunchGen: 0
+  property int exitListLaunchGen: 0
+  property int accountsLaunchGen: 0
+  property int statusWatchGen: -1
+  property int exitListWatchGen: -1
+  property int accountsWatchGen: -1
+
   Timer {
     // Every poll is skipped while its own process is still running, so one that
     // never exits — tailscale can hang on a network that is coming and going —
     // silently stops the panel refreshing at all, and it stays stopped. Reap
-    // anything still running well inside the refresh interval so the next tick
-    // starts clean.
+    // the runs it was armed over well inside the refresh interval, so the next
+    // tick starts clean.
     id: pollWatchdog
     interval: 15000
     repeat: false
     onTriggered: {
-      if (statusProcess.running) statusProcess.running = false
-      if (mullvadExitNodesProcess.running) mullvadExitNodesProcess.running = false
-      if (accountsProcess.running) accountsProcess.running = false
+      // Only the runs this arming was for. One that began after it was armed
+      // has had no 15 s and is not the run that looked hung: leave it, and
+      // watch it in its own turn.
+      var again = false
+      var verdict = Probe.watchdogVerdict(root.statusWatchGen, root.statusLaunchGen, statusProcess.running)
+      if (verdict === "stop") {
+        console.warn("tailscale", "poll watchdog stopped status")
+        statusProcess.running = false
+      } else if (verdict === "watch") {
+        root.statusWatchGen = root.statusLaunchGen
+        again = true
+      }
+      verdict = Probe.watchdogVerdict(root.exitListWatchGen, root.exitListLaunchGen, mullvadExitNodesProcess.running)
+      if (verdict === "stop") {
+        console.warn("tailscale", "poll watchdog stopped the exit-node list")
+        mullvadExitNodesProcess.running = false
+      } else if (verdict === "watch") {
+        root.exitListWatchGen = root.exitListLaunchGen
+        again = true
+      }
+      verdict = Probe.watchdogVerdict(root.accountsWatchGen, root.accountsLaunchGen, accountsProcess.running)
+      if (verdict === "stop") {
+        console.warn("tailscale", "poll watchdog stopped the account list")
+        accountsProcess.running = false
+      } else if (verdict === "watch") {
+        root.accountsWatchGen = root.accountsLaunchGen
+        again = true
+      }
+      if (again) pollWatchdog.start()
     }
   }
 
@@ -730,12 +789,22 @@ Item {
     id: statusProcess
     running: false
     command: []
-    stdout: StdioCollector { id: statusStdout; waitForEnd: true; onStreamFinished: root._statusOutput = text }
-    stderr: StdioCollector { id: statusStderr; waitForEnd: true; onStreamFinished: root._statusError = text }
+    stdout: BoundedStdio {
+      id: statusStdout
+      proc: statusProcess
+      maxChars: Probe.MAX_CHARS.status
+      onBudgetExceeded: root.abortRun(statusProcess, "status")
+    }
+    stderr: BoundedStdio {
+      id: statusStderr
+      proc: statusProcess
+      maxChars: Probe.MAX_CHARS.stderr
+      onBudgetExceeded: root.abortRun(statusProcess, "status")
+    }
     onExited: function(exitCode) {
       root.refreshing = false
-      var stdout = String(statusStdout.text || root._statusOutput || "")
-      var stderr = String(statusStderr.text || root._statusError || "")
+      var stdout = String(statusStdout.output)
+      var stderr = String(statusStderr.output)
       // A clean exit with no output means onExited ran before the collector
       // delivered stdout, not that tailscaled is down. Flipping to
       // "Disconnected" here made the bar flicker; keep the last state and
@@ -757,7 +826,7 @@ Item {
       else {
         console.warn("tailscale", "status exited " + exitCode + ": " + stderr.trim())
         root.resetUnavailable("Disconnected")
-        root.lastError = stderr.trim()
+        root.lastError = root.elideStatus(stderr)
       }
       root.noteProbeExit("status", exitCode)
     }
@@ -767,11 +836,21 @@ Item {
     id: accountsProcess
     running: false
     command: []
-    stdout: StdioCollector { id: accountsStdout; waitForEnd: true; onStreamFinished: root._accountsOutput = text }
-    stderr: StdioCollector { id: accountsStderr; waitForEnd: true; onStreamFinished: root._accountsError = text }
+    stdout: BoundedStdio {
+      id: accountsStdout
+      proc: accountsProcess
+      maxChars: Probe.MAX_CHARS.default
+      onBudgetExceeded: root.abortRun(accountsProcess, "accounts")
+    }
+    stderr: BoundedStdio {
+      id: accountsStderr
+      proc: accountsProcess
+      maxChars: Probe.MAX_CHARS.stderr
+      onBudgetExceeded: root.abortRun(accountsProcess, "accounts")
+    }
     onExited: function(exitCode) {
-      var stdout = String(accountsStdout.text || root._accountsOutput || "")
-      var stderr = String(accountsStderr.text || root._accountsError || "")
+      var stdout = String(accountsStdout.output)
+      var stderr = String(accountsStderr.output)
       if (exitCode === 0) root.parseAccounts(stdout)
       else {
         root.parseAccounts("")
@@ -790,10 +869,20 @@ Item {
     id: mullvadExitNodesProcess
     running: false
     command: []
-    stdout: StdioCollector { id: mullvadExitNodesStdout; waitForEnd: true; onStreamFinished: root._mullvadExitNodesOutput = text }
-    stderr: StdioCollector { id: mullvadExitNodesStderr; waitForEnd: true; onStreamFinished: root._mullvadExitNodesError = text }
+    stdout: BoundedStdio {
+      id: mullvadExitNodesStdout
+      proc: mullvadExitNodesProcess
+      maxChars: Probe.MAX_CHARS.default
+      onBudgetExceeded: root.abortRun(mullvadExitNodesProcess, "exitList")
+    }
+    stderr: BoundedStdio {
+      id: mullvadExitNodesStderr
+      proc: mullvadExitNodesProcess
+      maxChars: Probe.MAX_CHARS.stderr
+      onBudgetExceeded: root.abortRun(mullvadExitNodesProcess, "exitList")
+    }
     onExited: function(exitCode) {
-      var stdout = String(mullvadExitNodesStdout.text || root._mullvadExitNodesOutput || "")
+      var stdout = String(mullvadExitNodesStdout.output)
       if (exitCode === 0) root.parseMullvadExitNodes(stdout)
       else root.parseMullvadExitNodes("")
       root.noteProbeExit("exitList", exitCode)
@@ -804,11 +893,21 @@ Item {
     id: actionProcess
     running: false
     command: []
-    stdout: StdioCollector { id: actionStdout; waitForEnd: true; onStreamFinished: root._actionOutput = text }
-    stderr: StdioCollector { id: actionStderr; waitForEnd: true; onStreamFinished: root._actionError = text }
+    stdout: BoundedStdio {
+      id: actionStdout
+      proc: actionProcess
+      maxChars: Probe.MAX_CHARS.default
+      onBudgetExceeded: root.abortRun(actionProcess, "action")
+    }
+    stderr: BoundedStdio {
+      id: actionStderr
+      proc: actionProcess
+      maxChars: Probe.MAX_CHARS.stderr
+      onBudgetExceeded: root.abortRun(actionProcess, "action")
+    }
     onExited: function(exitCode) {
-      var stdout = String(actionStdout.text || root._actionOutput || "")
-      var stderr = String(actionStderr.text || root._actionError || "")
+      var stdout = String(actionStdout.output)
+      var stderr = String(actionStderr.output)
       if (exitCode !== 0) {
         root._desired = -1
         root.lastError = elideStatus(stderr || stdout || "Tailscale command failed")
@@ -827,8 +926,10 @@ Item {
     id: loginProcess
     running: false
     command: []
-    stdout: SplitParser { onRead: function(data) { root.handleLoginOutput(data, false) } }
-    stderr: SplitParser { onRead: function(data) { root.handleLoginOutput(data, true) } }
+    // output-bounded: no split marker, so the engine keeps no partial line;
+    // Model.appendBounded caps what handleLoginOutput keeps.
+    stdout: SplitParser { splitMarker: ""; onRead: function(data) { root.handleLoginOutput(data, false) } }
+    stderr: SplitParser { splitMarker: ""; onRead: function(data) { root.handleLoginOutput(data, true) } }
     onExited: function(exitCode) {
       var combined = String(root._loginOutput || "") + "\n" + String(root._loginError || "")
       var opened = root.openAuthUrlFrom(combined, true)
@@ -851,11 +952,21 @@ Item {
     id: switchProcess
     running: false
     command: []
-    stdout: StdioCollector { id: switchStdout; waitForEnd: true; onStreamFinished: root._switchOutput = text }
-    stderr: StdioCollector { id: switchStderr; waitForEnd: true; onStreamFinished: root._switchError = text }
+    stdout: BoundedStdio {
+      id: switchStdout
+      proc: switchProcess
+      maxChars: Probe.MAX_CHARS.default
+      onBudgetExceeded: root.abortRun(switchProcess, "switch")
+    }
+    stderr: BoundedStdio {
+      id: switchStderr
+      proc: switchProcess
+      maxChars: Probe.MAX_CHARS.stderr
+      onBudgetExceeded: root.abortRun(switchProcess, "switch")
+    }
     onExited: function(exitCode) {
-      var stdout = String(switchStdout.text || root._switchOutput || "")
-      var stderr = String(switchStderr.text || root._switchError || "")
+      var stdout = String(switchStdout.output)
+      var stderr = String(switchStderr.output)
       if (exitCode !== 0) {
         root.lastError = elideStatus(stderr || stdout || "Account switch failed")
         root.actionStatus = root.lastError
@@ -875,11 +986,21 @@ Item {
     id: exitNodeProcess
     running: false
     command: []
-    stdout: StdioCollector { id: exitNodeStdout; waitForEnd: true; onStreamFinished: root._exitNodeOutput = text }
-    stderr: StdioCollector { id: exitNodeStderr; waitForEnd: true; onStreamFinished: root._exitNodeError = text }
+    stdout: BoundedStdio {
+      id: exitNodeStdout
+      proc: exitNodeProcess
+      maxChars: Probe.MAX_CHARS.default
+      onBudgetExceeded: root.abortRun(exitNodeProcess, "exitNode")
+    }
+    stderr: BoundedStdio {
+      id: exitNodeStderr
+      proc: exitNodeProcess
+      maxChars: Probe.MAX_CHARS.stderr
+      onBudgetExceeded: root.abortRun(exitNodeProcess, "exitNode")
+    }
     onExited: function(exitCode) {
-      var stdout = String(exitNodeStdout.text || root._exitNodeOutput || "")
-      var stderr = String(exitNodeStderr.text || root._exitNodeError || "")
+      var stdout = String(exitNodeStdout.output)
+      var stderr = String(exitNodeStderr.output)
       if (exitCode !== 0) {
         root.lastError = elideStatus(stderr || stdout || "Exit node selection failed")
         root.actionStatus = root.lastError
@@ -898,8 +1019,14 @@ Item {
     id: userIdProcess
     running: false
     command: []
-    stdout: StdioCollector { id: userIdStdout; waitForEnd: true; onStreamFinished: root.operatorUserRaw = text.trim() }
+    stdout: BoundedStdio {
+      id: userIdStdout
+      proc: userIdProcess
+      maxChars: Probe.MAX_CHARS.userId
+      onBudgetExceeded: root.abortRun(userIdProcess, "userId")
+    }
     onExited: function(exitCode) {
+      root.operatorUserRaw = userIdStdout.output.trim()
       if (exitCode !== 0) {
         root.lastError = "Could not resolve the current account name"
         root.actionStatus = root.lastError
@@ -912,11 +1039,21 @@ Item {
     id: operatorProcess
     running: false
     command: []
-    stdout: StdioCollector { id: operatorStdout; waitForEnd: true; onStreamFinished: root._operatorOutput = text }
-    stderr: StdioCollector { id: operatorStderr; waitForEnd: true; onStreamFinished: root._operatorError = text }
+    stdout: BoundedStdio {
+      id: operatorStdout
+      proc: operatorProcess
+      maxChars: Probe.MAX_CHARS.default
+      onBudgetExceeded: root.abortRun(operatorProcess, "operator")
+    }
+    stderr: BoundedStdio {
+      id: operatorStderr
+      proc: operatorProcess
+      maxChars: Probe.MAX_CHARS.stderr
+      onBudgetExceeded: root.abortRun(operatorProcess, "operator")
+    }
     onExited: function(exitCode) {
-      var stdout = String(operatorStdout.text || root._operatorOutput || "")
-      var stderr = String(operatorStderr.text || root._operatorError || "")
+      var stdout = String(operatorStdout.output)
+      var stderr = String(operatorStderr.output)
       if (exitCode !== 0) {
         root.lastError = elideStatus(stderr || stdout || "Tailscale authorization failed")
         root.actionStatus = root.lastError
@@ -942,8 +1079,6 @@ Item {
   // user is offered the pkexec authorize step before the first failure.
   function setPref(flag, value) {
     if (!installed || !running || prefSetProcess.running) return
-    _prefSetOutput = ""
-    _prefSetError = ""
     prefSetProcess.command = Probe.wrap(Probe.DEADLINE_MS.prefSet, ["tailscale", "set", flag + "=" + (value ? "true" : "false")])
     prefSetProcess.running = true
   }
@@ -970,8 +1105,6 @@ Item {
 
   function refreshSuggest() {
     if (!installed || !running || suggestProcess.running) return
-    _suggestOutput = ""
-    _suggestError = ""
     suggesting = true
     suggestProcess.command = Probe.wrap(Probe.DEADLINE_MS.suggest, ["tailscale", "exit-node", "suggest"])
     suggestProcess.running = true
@@ -981,11 +1114,21 @@ Item {
     id: prefsProcess
     running: false
     command: []
-    stdout: StdioCollector { id: prefsStdout; waitForEnd: true; onStreamFinished: root._prefsOutput = text }
-    stderr: StdioCollector { id: prefsStderr; waitForEnd: true; onStreamFinished: root._prefsError = text }
+    stdout: BoundedStdio {
+      id: prefsStdout
+      proc: prefsProcess
+      maxChars: Probe.MAX_CHARS.default
+      onBudgetExceeded: root.abortRun(prefsProcess, "prefs")
+    }
+    stderr: BoundedStdio {
+      id: prefsStderr
+      proc: prefsProcess
+      maxChars: Probe.MAX_CHARS.stderr
+      onBudgetExceeded: root.abortRun(prefsProcess, "prefs")
+    }
     onExited: function(exitCode) {
       if (exitCode === 0) {
-        var parsed = Model.parsePrefs(prefsStdout.text || root._prefsOutput || "")
+        var parsed = Model.parsePrefs(prefsStdout.output)
         if (parsed.ok) {
           root.prefsOk = true
           root.routeAll = parsed.routeAll
@@ -1004,12 +1147,22 @@ Item {
     id: suggestProcess
     running: false
     command: []
-    stdout: StdioCollector { id: suggestStdout; waitForEnd: true; onStreamFinished: root._suggestOutput = text }
-    stderr: StdioCollector { id: suggestStderr; waitForEnd: true; onStreamFinished: root._suggestError = text }
+    stdout: BoundedStdio {
+      id: suggestStdout
+      proc: suggestProcess
+      maxChars: Probe.MAX_CHARS.default
+      onBudgetExceeded: root.abortRun(suggestProcess, "suggest")
+    }
+    stderr: BoundedStdio {
+      id: suggestStderr
+      proc: suggestProcess
+      maxChars: Probe.MAX_CHARS.stderr
+      onBudgetExceeded: root.abortRun(suggestProcess, "suggest")
+    }
     onExited: function(exitCode) {
       root.suggesting = false
       if (exitCode === 0) {
-        root.suggestedExitNode = Model.parseSuggest(suggestStdout.text || root._suggestOutput || "")
+        root.suggestedExitNode = Model.parseSuggest(suggestStdout.output)
       } else {
         root.suggestedExitNode = ""
       }
@@ -1021,11 +1174,21 @@ Item {
     id: prefSetProcess
     running: false
     command: []
-    stdout: StdioCollector { id: prefSetStdout; waitForEnd: true; onStreamFinished: root._prefSetOutput = text }
-    stderr: StdioCollector { id: prefSetStderr; waitForEnd: true; onStreamFinished: root._prefSetError = text }
+    stdout: BoundedStdio {
+      id: prefSetStdout
+      proc: prefSetProcess
+      maxChars: Probe.MAX_CHARS.default
+      onBudgetExceeded: root.abortRun(prefSetProcess, "prefSet")
+    }
+    stderr: BoundedStdio {
+      id: prefSetStderr
+      proc: prefSetProcess
+      maxChars: Probe.MAX_CHARS.stderr
+      onBudgetExceeded: root.abortRun(prefSetProcess, "prefSet")
+    }
     onExited: function(exitCode) {
-      var stdout = String(prefSetStdout.text || root._prefSetOutput || "")
-      var stderr = String(prefSetStderr.text || root._prefSetError || "")
+      var stdout = String(prefSetStdout.output)
+      var stderr = String(prefSetStderr.output)
       if (exitCode !== 0) {
         // Access denied = operator not authorized: offer the authorize step.
         if (/access denied/i.test(stderr) || /access denied/i.test(stdout)) {
@@ -1077,7 +1240,6 @@ Item {
   }
 
   property string _ackWritePending: ""
-  property string _receiveStateOut: ""
   readonly property string ackStateDir: Quickshell.env("HOME") + "/.local/state/gdeyoung.tailfin"
 
   // mkdir -p at startup: FileView.setText cannot create parent dirs.

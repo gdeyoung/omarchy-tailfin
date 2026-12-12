@@ -59,8 +59,12 @@ real machine names, IP addresses, or tailnet identifiers.
 
 ## Install
 
-Requires the `tailscale` CLI on PATH (`pacman -S tailscale`); `wl-copy` for
-copy actions.
+**Manual setup — Tailfin reads Tailscale; it does not install or start it.**
+It needs the `tailscale` CLI and the `tailscaled` system service running;
+`wl-copy` is needed for copy actions. On Omarchy the Tailscale entry in the
+Omarchy menu sets all of that up (`omarchy-install-service-tailscale`: installs
+the package, enables `tailscaled`, sets operator mode — one password prompt).
+Elsewhere: `sudo pacman -S tailscale && sudo systemctl enable --now tailscaled`.
 
 ```sh
 omarchy plugin add https://github.com/gdeyoung/omarchy-tailfin.git --enable
@@ -97,8 +101,12 @@ access control.
 `exitnode <host|ip|"">`, `ack <warning>`, `unack`, `ssh <host>`,
 `receive <on|off>`. `status` carries a `probe` block: the last exit code of
 every command the service runs (`-1` = not run yet, `124`/`137` = killed at
-its deadline), the failure and deadline-hit counters since load, and the
-deadlines themselves; `lastError` is the line the panel shows under the hero.
+its deadline, `15`/`9` = stopped by a signal — past its output budget, which
+`overBudgets` counts, or by the 15 s poll watchdog, which logs a line when it
+stops something; `9` is also the kill-after of a deadline whose TERM was
+ignored), the failure, deadline-hit and over-budget counters since load, and
+the deadlines and output budgets themselves; `lastError` is the line the
+panel shows under the hero.
 
 ## Remove
 
@@ -115,6 +123,46 @@ both ways. Tailfin adds the tabs, exit-node sliders, machine actions, Taildrop
 controls, health acknowledgement, and the account switcher.
 
 ## Changelog
+
+### v0.7.12
+
+- Every output stream now has a budget (`BoundedStdio.qml`,
+  `Probe.MAX_CHARS`; marketplace review #16201). The v0.7.10 deadlines bound
+  runtime alone: each run's whole output was collected before it was parsed,
+  so a `tailscale status --json` that printed without end would be held in
+  the shell until the run ended. Each stream is now watched while the run is
+  still going; the first update past its budget stops the run — SIGTERM to
+  the timeout wrapper, which SIGKILLs the command's whole process group a
+  second later, the same reap the deadline performs. An over-budget run is
+  never parsed, counts as a failure, puts "Status printed more than its
+  output budget and was stopped" under the hero, and is counted in
+  `probe.overBudgets`. Budgets: 8 Mi characters for status (68 kB for 45
+  peers here, so room for roughly 5,500), 2 Mi for the other JSON streams,
+  64 Ki for every stderr, 256 for `id -un`. The two `tailscale up` buffers
+  are capped the same way (`Model.appendBounded`), and the one raw stderr
+  that reached `lastError` is elided like every other line, so what crosses
+  IPC is bounded as well. Measured in the scratch engine with the real
+  service: a 24 MB `status` flood took the shell's peak resident size from
+  101 MB to 316 MB on v0.7.11; v0.7.12 stopped the run 0.8 s after it began
+  and peaked at 159 MB, then reported the stop and recovered on the next run.
+- The poll watchdog no longer stops a run it was not armed over. It is armed
+  when a refresh launches status, the exit-node list or the account list, and
+  fires 15 s later; it used to stop whatever was running then, which is
+  usually not the run it was armed over: a refresh launched inside those 15 s
+  (seen on the real bar during this release's live check — the over-budget
+  run was stopped before its budget could judge it: exit 15, no budget line),
+  or at a short refresh interval a later poll. It now stops only the runs it
+  was armed over, watches a later run in its own turn, and logs a line
+  whenever it stops something.
+- README: the Install section states the manual setup the plugin relies on
+  (the `tailscale` CLI and a running `tailscaled`), which the marketplace
+  records separately from installation (review #17999).
+
+- Tests: `tests/output-cap.test.mjs` — the budgets, every stream the service
+  declares is a bounded collector wired to its own Process and probe key, no
+  handler reads the engine's unbounded buffer, the login buffers, and the
+  ledger. `tests/deadline.test.mjs` — the poll watchdog's verdict table and
+  its wiring.
 
 ### v0.7.11
 
@@ -160,8 +208,8 @@ controls, health acknowledgement, and the account switcher.
 ## Development
 
 ```sh
-node --test tests/                # model tests + probe deadline tests (real captured CLI output)
-qmllint -I /usr/share/omarchy/shell Panel.qml Service.qml
+node --test tests/                # model tests + probe deadline tests + output budget tests (real captured CLI output)
+qmllint -I /usr/share/omarchy/shell Panel.qml Service.qml BoundedStdio.qml
 omarchy plugin validate .
 ```
 
