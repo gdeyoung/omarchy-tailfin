@@ -54,17 +54,25 @@ var DEADLINE_MS = {
   login: 120000,    // tailscale up — blocks until the browser login the plugin opened is done
   exitNode: 8000,   // tailscale set --exit-node=… — a write
   operator: 120000, // pkexec tailscale set --operator — includes the password prompt
-  prefSet: 8000     // tailscale set <pref> — a write
+  prefSet: 8000,    // tailscale set <pref> — a write
+  rename: 30000     // tailscale set --nickname=… — a write; for another profile it is
+                    // switch → rename → switch back, and a switch may wait on a login
 }
 
 // v0.7.12, marketplace review #16201: the deadlines above bound runtime
 // alone, so a run that printed without end could still exhaust memory before
-// its deadline. Every output stream now also has a character budget
-// (BoundedStdio.qml watches the stream while the run is going): a stream that
-// passes it stops its run at once — SIGTERM to the timeout wrapper, which
-// forwards it and SIGKILLs the group a second later, the same reap the
+// its deadline. Every output stream now also has a character budget: a stream
+// that passes it stops its run at once — SIGTERM to the timeout wrapper,
+// which forwards it and SIGKILLs the group a second later, the same reap the
 // deadline performs. An over-budget run is never parsed, counts as a failure
 // and says why in lastError.
+//
+// v0.8.0, marketplace review #18018: the budget is enforced before the
+// buffer, not after it. The engine's own collector holds every byte it reads
+// and the stop above is asynchronous, so watching its length left more than
+// the budget in memory while the stop took effect. BoundedStdio.qml is now a
+// streaming parser: the engine hands each chunk over and keeps nothing, the
+// component keeps at most the budget (Model.capStream) and counts the rest.
 //
 // Sized from the reference machine: `status --json` is 68 kB for 45 peers
 // (about 1.5 kB per peer), so 8 Mi characters leaves room for roughly 5,500
@@ -77,6 +85,23 @@ var MAX_CHARS = {
   stderr: 64 * 1024,        // every stderr stream
   login: 64 * 1024,         // tailscale up — a login URL and a few status lines
   userId: 256               // /usr/bin/id -un
+}
+
+// v0.8.0: characters the streams dropped past their budgets, summed over
+// every BoundedStdio of this engine. A .pragma library is one instance per
+// engine, so the collectors (which import it) and the service (which reports
+// the count under `probe.overBudgetDroppedChars`) share it without wiring
+// each stream to the service. The per-run count of an over-budget stream is
+// still an over-budget run (probeOverBudgets); this says how much was lost.
+var _droppedChars = 0
+
+function noteDropped(chars) {
+  var count = Number(chars)
+  if (count > 0) _droppedChars += count
+}
+
+function droppedChars() {
+  return _droppedChars
 }
 
 // [timeout, -k, 1, <seconds>, argv…]. The deadline rounds UP to whole seconds.

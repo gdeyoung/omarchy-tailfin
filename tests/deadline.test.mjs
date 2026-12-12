@@ -117,7 +117,7 @@ test("deadlines: whole seconds, at least 2 s; writes at least 5 s; the two comma
     assert.ok(Number.isInteger(ms) && ms % 1000 === 0, `${which}: ${ms} is not whole seconds`);
     assert.ok(ms >= 2000, `${which}: ${ms} ms is under the 2 s floor`);
   }
-  for (const key of ["action", "exitNode", "prefSet", "receiveSet"]) {
+  for (const key of ["action", "exitNode", "prefSet", "receiveSet", "rename"]) {
     assert.ok(Probe.DEADLINE_MS[key] >= 5000, `${key}: a write wants a generous deadline, got ${Probe.DEADLINE_MS[key]}`);
   }
   // `tailscale up` has no timeout of its own (blocks forever waiting for
@@ -256,10 +256,10 @@ const processBlocks = (qml) => [...qml.matchAll(/\n {2}Process \{\n    id: (\w+)
 
 test("every Process records its exit code with the key it was wrapped under, and uses the formal parameter form", () => {
   const blocks = processBlocks(serviceQml);
-  assert.equal(blocks.length, 15, "expected the fifteen service processes");
+  assert.equal(blocks.length, 16, "expected the sixteen service processes");
   const wrapped = [...serviceQml.matchAll(/(\w+)\.command = Probe\.wrap\(Probe\.DEADLINE_MS\.(\w+), /g)];
   // exitNodeProcess has two assignment sites (peer row, hostname row), so count processes, not sites.
-  assert.equal(new Set(wrapped.map((m) => m[1])).size, 15, "every process gets its command through Probe.wrap");
+  assert.equal(new Set(wrapped.map((m) => m[1])).size, 16, "every process gets its command through Probe.wrap");
   for (const [_, id, key] of wrapped) {
     const b = blocks.find((x) => x.id === id);
     assert.ok(b, `${id}.command is wrapped but its Process block was not found`);
@@ -283,12 +283,13 @@ test("the busy flags come down in onExited, so a killed run re-arms every guard"
   assert.match(body("suggestProcess"), /root\.suggesting = false/);
   assert.match(body("toggleReceiveProcess"), /root\.receiveBusy = false/);
   assert.match(body("switchProcess"), /root\.switchingAccountId = ""/);
+  assert.match(body("renameProcess"), /root\.renamingAccountId = ""/);
   assert.match(body("exitNodeProcess"), /root\.settingExitNodeId = ""/);
   // `running` clears on process death, so the `.running` guard that skipped a
   // busy probe lets the next tick through.
   for (const id of ["whichProcess", "statusProcess", "prefsProcess", "mullvadExitNodesProcess", "accountsProcess",
     "receiveStateProcess", "suggestProcess", "actionProcess", "loginProcess", "switchProcess",
-    "exitNodeProcess", "userIdProcess", "operatorProcess", "prefSetProcess"]) {
+    "renameProcess", "exitNodeProcess", "userIdProcess", "operatorProcess", "prefSetProcess"]) {
     assert.match(serviceQml, new RegExp(`\\b${id}\\.running\\b`), `${id}: no running guard`);
   }
   // The open-poll is gated on the status run finishing, which it now always does.

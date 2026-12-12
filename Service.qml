@@ -13,6 +13,9 @@ import "Probe.js" as Probe
 // v0.7.12: every output stream has a budget too (BoundedStdio,
 // Probe.MAX_CHARS) — a deadline bounds runtime alone, so a run that
 // printed without end could still exhaust memory before it fired.
+// v0.8.0: the budget is enforced before the buffer (BoundedStdio is a
+// streaming parser now — marketplace review #18018), and the connection can
+// be renamed from the panel (renameProcess — spec T2).
 Item {
   id: root
 
@@ -47,6 +50,9 @@ Item {
   property string selectedAccountId: ""
   property string selectedAccountLabel: ""
   property string switchingAccountId: ""
+  // v0.8.0 (spec T2): the connection being renamed, and the name asked for.
+  property string renamingAccountId: ""
+  property string _renameNickname: ""
   property string settingExitNodeId: ""
   property bool accountsAccessDenied: false
   property string actionStatus: ""
@@ -99,6 +105,7 @@ Item {
   property int exitNodeProbeExit: -1
   property int operatorProbeExit: -1
   property int prefSetProbeExit: -1
+  property int renameProbeExit: -1
   property int probeFailures: 0      // non-zero exits since load
   property int probeDeadlines: 0     // of those, runs killed at their deadline
   property int probeOverBudgets: 0  // of those, runs stopped for printing past their output budget
@@ -111,7 +118,7 @@ Item {
     accounts: "Connections", suggest: "Exit node suggestion", receive: "Taildrop receive state",
     receiveSet: "Taildrop receive toggle", userId: "Account name", action: "Tailscale command",
     switch: "Account switch", login: "Tailscale login", exitNode: "Exit node change",
-    operator: "Tailscale authorization", prefSet: "Preference change"
+    operator: "Tailscale authorization", prefSet: "Preference change", rename: "Connection rename"
   })
 
   function noteProbeExit(which: string, code: int) {
@@ -129,6 +136,7 @@ Item {
     else if (which === "login") root.loginProbeExit = code
     else if (which === "exitNode") root.exitNodeProbeExit = code
     else if (which === "operator") root.operatorProbeExit = code
+    else if (which === "rename") root.renameProbeExit = code
     else root.prefSetProbeExit = code
     // v0.7.12: a run stopped for printing past its output budget is a
     // failure whatever its exit code, and says so instead of a deadline line.
@@ -179,10 +187,14 @@ Item {
       exitNodeExit: root.exitNodeProbeExit,
       operatorExit: root.operatorProbeExit,
       prefSetExit: root.prefSetProbeExit,
+      renameExit: root.renameProbeExit,
       failures: root.probeFailures,
       deadlines: root.probeDeadlines,
       deadlineMs: Probe.DEADLINE_MS,
       overBudgets: root.probeOverBudgets,
+      // v0.8.0: what the budgets cost — characters dropped past them, summed
+      // over every stream (BoundedStdio keeps the ledger through Probe.js).
+      overBudgetDroppedChars: Probe.droppedChars(),
       maxChars: Probe.MAX_CHARS
     }
   }
@@ -215,7 +227,7 @@ Item {
     }
   }
 
-  readonly property bool busy: whichProcess.running || statusProcess.running || mullvadExitNodesProcess.running || accountsProcess.running || actionProcess.running || loginProcess.running || switchProcess.running || operatorProcess.running || exitNodeProcess.running || prefsProcess.running || suggestProcess.running || prefSetProcess.running
+  readonly property bool busy: whichProcess.running || statusProcess.running || mullvadExitNodesProcess.running || accountsProcess.running || actionProcess.running || loginProcess.running || switchProcess.running || renameProcess.running || operatorProcess.running || exitNodeProcess.running || prefsProcess.running || suggestProcess.running || prefSetProcess.running
   readonly property string userName: Quickshell.env("USER") || Quickshell.env("LOGNAME")
   // fork: the real account name, resolved from the actual UID via an absolute
   // /usr/bin/id invocation in the user session (never from env vars, which can
@@ -272,6 +284,10 @@ Item {
     return Model.accountLabel(account)
   }
 
+  function accountSubLabel(account) {
+    return Model.accountSubLabel(account)
+  }
+
   function copyToClipboard(value, label) {
     var text = String(value || "")
     if (text === "") return
@@ -315,9 +331,10 @@ Item {
     return /^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.?$/.test(s)
   }
 
-  // POSIX single-quoting, applied independently to each interpolated value.
+  // POSIX single-quoting, applied independently to each interpolated value —
+  // one implementation for the SSH command and the rename plan (v0.8.0).
   function shellQuote(s) {
-    return "'" + String(s).replace(/'/g, "'\\''") + "'"
+    return Model.shellQuote(s)
   }
 
   function sshPeer(peer) {
@@ -448,6 +465,7 @@ Item {
     selectedAccountId = ""
     selectedAccountLabel = ""
     switchingAccountId = ""
+    renamingAccountId = ""
     settingExitNodeId = ""
     accountsAccessDenied = false
     // fork
@@ -558,10 +576,29 @@ Item {
 
   function switchAccount(id) {
     var accountId = String(id || "")
-    if (!installed || accountId === "" || accountId === selectedAccountId || switchProcess.running) return
+    // v0.8.0: not while the connection is being renamed — the plan switches
+    // profiles itself, and two switches at once end on the wrong one.
+    if (!installed || accountId === "" || accountId === selectedAccountId || switchProcess.running || renameProcess.running) return
     switchingAccountId = accountId
     switchProcess.command = Probe.wrap(Probe.DEADLINE_MS.switch, ["tailscale", "switch", accountId])
     switchProcess.running = true
+  }
+
+  // v0.8.0 (spec T2, stock 4.6): rename this connection — the profile's
+  // nickname, never a peer's name (that belongs to the other machine).
+  // Like a preference change it needs the operator: without it tailscale
+  // answers "Access denied", which the panel turns into its authorize step.
+  function renameAccount(id, nickname) {
+    // true when a rename started, false when a guard stopped it — the row
+    // keeps its editor open in that case instead of dropping the draft.
+    if (!installed || renameProcess.running || switchProcess.running || exitNodeProcess.running) return false
+    var plan = Model.renamePlan(id, selectedAccountId, nickname)
+    if (!plan) return false
+    _renameNickname = String(nickname || "").trim()
+    renamingAccountId = String(id || "")
+    renameProcess.command = Probe.wrap(Probe.DEADLINE_MS.rename, plan.command)
+    renameProcess.running = true
+    return true
   }
 
   function exitNodeTarget(peer) {
@@ -574,7 +611,7 @@ Item {
   }
 
   function setExitNode(peer) {
-    if (!installed || !running || !peer || exitNodeProcess.running) return
+    if (!installed || !running || !peer || exitNodeProcess.running || renameProcess.running) return
     var active = peer.ExitNode === true
     var target = active ? "" : exitNodeTarget(peer)
     if (!active && target === "") return
@@ -583,10 +620,23 @@ Item {
     exitNodeProcess.running = true
   }
 
+  // v0.8.0 (spec T1): picking from the tailnet's exit-node list. Unlike
+  // setExitNode this never clears — the active row is not a pick, and the way
+  // out is the banner's Disconnect. (The Mullvad region rows and the IPC verb
+  // keep the toggling setter.)
+  function chooseExitNode(peer) {
+    if (!installed || !running || !peer || exitNodeProcess.running || renameProcess.running) return
+    var target = exitNodeTarget(peer)
+    if (target === "") return
+    settingExitNodeId = String(peer.id || "")
+    exitNodeProcess.command = Probe.wrap(Probe.DEADLINE_MS.exitNode, ["tailscale", "set", "--exit-node=" + target])
+    exitNodeProcess.running = true
+  }
+
   // fork: set by hostname/FQDN (suggest row, "none" row) — target is used
   // verbatim; empty string clears the exit node.
   function setExitNodeHost(target) {
-    if (!installed || !running || exitNodeProcess.running) return
+    if (!installed || !running || exitNodeProcess.running || renameProcess.running) return
     settingExitNodeId = target === "" ? "none" : "host:" + target
     exitNodeProcess.command = Probe.wrap(Probe.DEADLINE_MS.exitNode, ["tailscale", "set", "--exit-node=" + target])
     exitNodeProcess.running = true
@@ -978,6 +1028,49 @@ Item {
       }
       root.switchingAccountId = ""
       root.noteProbeExit("switch", exitCode)
+      delayedRefresh.restart()
+    }
+  }
+
+  // v0.8.0 (spec T2): reports like a preference change — a dim line for
+  // 2.2 s on success, an urgent one that stays on failure, and the accounts
+  // cache dropped so the row shows the new name without waiting for its tick.
+  Process {
+    id: renameProcess
+    running: false
+    command: []
+    stdout: BoundedStdio {
+      id: renameStdout
+      proc: renameProcess
+      maxChars: Probe.MAX_CHARS.default
+      onBudgetExceeded: root.abortRun(renameProcess, "rename")
+    }
+    stderr: BoundedStdio {
+      id: renameStderr
+      proc: renameProcess
+      maxChars: Probe.MAX_CHARS.stderr
+      onBudgetExceeded: root.abortRun(renameProcess, "rename")
+    }
+    onExited: function(exitCode) {
+      var stdout = String(renameStdout.output)
+      var stderr = String(renameStderr.output)
+      if (exitCode !== 0) {
+        if (/access denied/i.test(stderr) || /access denied/i.test(stdout)) {
+          root.accountsAccessDenied = true
+          root.lastError = "Authorize Tailscale operator to rename this connection"
+        } else {
+          root.lastError = elideStatus(stderr || stdout || "Could not rename this connection")
+        }
+        root.actionStatus = root.lastError
+        actionStatusTimer.restart()
+      } else {
+        root.lastError = ""
+        root.actionStatus = "Renamed to " + root._renameNickname
+        actionStatusTimer.restart()
+        root._lastAccountsRefreshMs = 0
+      }
+      root.renamingAccountId = ""
+      root.noteProbeExit("rename", exitCode)
       delayedRefresh.restart()
     }
   }

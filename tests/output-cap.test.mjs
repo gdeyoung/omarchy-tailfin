@@ -16,18 +16,22 @@
 //   5. the `tailscale up` buffers grow through Model.appendBounded and
 //      nothing else, and lastError never takes raw process output,
 //   6. the stop abortRun relies on is real: SIGTERM to the timeout wrapper
-//      ends a TERM-ignoring command and its descendants about a second later.
-// The collector itself is exercised with the engine (scratch shell and the
-// live bar), not here.
+//      ends a TERM-ignoring command and its descendants about a second later,
+//   7. (v0.8.0, review #18018) the cap sits before the buffer: the collector
+//      is a streaming parser that retains at most the budget per stream and
+//      counts what it drops.
+// The collector's arithmetic is Model.capStream, tested here; an opt-in test
+// runs the real component under a headless quickshell when one is installed.
 // Run: node --test tests/output-cap.test.mjs
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
-import { readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import vm from "node:vm";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const require = createRequire(import.meta.url);
@@ -43,6 +47,50 @@ vm.runInContext(
 const serviceQml = readFileSync(path.join(root, "Service.qml"), "utf8");
 const collectorQml = readFileSync(path.join(root, "BoundedStdio.qml"), "utf8");
 const lines = serviceQml.split("\n");
+
+// --- an opt-in engine for the collector -------------------------------------------
+// BoundedStdio's cap is arithmetic (tested below), but the finding it answers
+// (#18018) is about what the engine holds. When quickshell is installed the
+// real component runs here, headless, against a process that prints far past
+// its budget. Set TAILFIN_ENGINE_TESTS=0 to skip, QUICKSHELL_BIN to choose.
+const quickshell = process.env.QUICKSHELL_BIN
+  || ["quickshell", "/usr/sbin/quickshell", "/usr/bin/quickshell"].find((c) => {
+    if (c.includes("/")) return existsSync(c);
+    const r = spawnSync(c, ["--version"], { encoding: "utf8", timeout: 5000 });
+    return r.status === 0;
+  });
+const engine = {
+  reason: process.env.TAILFIN_ENGINE_TESTS === "0" ? "disabled by TAILFIN_ENGINE_TESTS=0"
+    : quickshell ? false : "quickshell is not installed",
+  // `body` is the ShellRoot's content; returns the engine's whole output.
+  run(body) {
+    const dir = mkdtempSync(path.join(tmpdir(), "tailfin-engine-"));
+    const file = path.join(dir, "shell.qml");
+    writeFileSync(file, [
+      "import QtQuick",
+      "import Quickshell",
+      "import Quickshell.Io",
+      `import "${pathToFileURL(path.join(root, "Probe.js")).href}" as Probe`,
+      `import "${pathToFileURL(root).href}" as Plugin`,
+      "ShellRoot {",
+      "  id: root",
+      "  property int signals: 0",
+      "  property int step: 0",
+      body,
+      "}",
+    ].join("\n"));
+    try {
+      const r = spawnSync(quickshell, ["--no-duplicate", "-p", file], {
+        encoding: "utf8", timeout: 20000,
+        env: { ...process.env, QT_QPA_PLATFORM: "offscreen" },
+      });
+      assert.equal(r.error, undefined, String(r.error));
+      return r.stdout + r.stderr;
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+};
 
 // --- the budgets -----------------------------------------------------------------
 test("Probe.MAX_CHARS: whole positive numbers in the documented order", () => {
@@ -99,8 +147,8 @@ test("every stdout/stderr the service declares is a BoundedStdio wired to its ow
   assert.deepEqual(
     [...owners].sort(),
     ["accountsProcess", "actionProcess", "exitNodeProcess", "mullvadExitNodesProcess", "operatorProcess",
-      "prefSetProcess", "prefsProcess", "receiveStateProcess", "statusProcess", "suggestProcess",
-      "switchProcess", "userIdProcess"],
+      "prefSetProcess", "prefsProcess", "receiveStateProcess", "renameProcess", "statusProcess",
+      "suggestProcess", "switchProcess", "userIdProcess"],
     "the set of Processes that collect output changed: wire the new one the same way, or update this list");
   assert.doesNotMatch(serviceQml, /waitForEnd: true/, "waitForEnd hides the stream until it has ended");
 });
@@ -114,14 +162,124 @@ test("handlers read the bounded `output`, never the engine's buffer", () => {
   assert.match(serviceQml, /root\.operatorUserRaw = userIdStdout\.output\.trim\(\)/);
 });
 
-test("BoundedStdio: watches the stream while the run is going, resets per run, hands over the whole stream once", () => {
-  assert.match(collectorQml, /^StdioCollector \{/m);
-  assert.match(collectorQml, /\n {2}waitForEnd: false\n/, "the buffer must update as chunks arrive");
-  assert.match(collectorQml, /if \(!overBudget && text\.length > maxChars\) \{\n {6}overBudget = true\n {6}budgetExceeded\(\)/);
-  // a new run starts clean, and a run that printed nothing hands over ""
-  assert.match(collectorQml, /on_ProcRunningChanged: if \(_procRunning\) \{\n {4}output = ""\n {4}overBudget = false/);
-  assert.match(collectorQml, /onStreamFinished: output = overBudget \|\| !_sawData \? "" : text/);
+test("BoundedStdio: a streaming parser that resets per run and hands over the whole stream", () => {
+  // v0.8.0, review #18018: the engine's StdioCollector keeps every byte it
+  // reads, so the component may not be one. It is a SplitParser with no
+  // split marker: each chunk is handed over as it arrives, the engine holds
+  // nothing, and the cap is applied in the component.
+  const code = collectorQml.replace(/^ *\/\/.*$/gm, "");
+  assert.match(collectorQml, /^SplitParser \{/m);
+  assert.match(collectorQml, /^ {2}splitMarker: ""$/m, "a split marker makes the engine hold a partial segment");
+  assert.doesNotMatch(code, /StdioCollector/, "the engine's collector buffers the whole stream");
+  assert.doesNotMatch(collectorQml, /waitForEnd/, "waitForEnd is a StdioCollector property");
+  // A new run starts clean, hung on the Process's own `started` signal: the
+  // engine notifies `running` only after `exited` (checked under the engine),
+  // so a binding on it misses a run that is started from an exit handler.
+  assert.match(collectorQml, /function reset\(\) \{\n {4}overBudget = false\n {4}droppedChars = 0\n {4}_kept = ""\n {2}\}/);
+  assert.match(collectorQml, /property Connections _starts: Connections \{\n {4}target: root\.proc\n {4}function onStarted\(\) \{ root\.reset\(\) \}\n {2}\}/);
+  assert.doesNotMatch(code, /_procRunning/, "a reset keyed on the `running` binding is back");
+  // the first chunk past the budget raises the signal, once
+  assert.match(collectorQml, /if \(kept\.over && !overBudget\) \{\n {6}overBudget = true\n {6}budgetExceeded\(\)/);
+  // what is retained is the stream; an over-budget stream is never handed over
+  assert.match(collectorQml, /property string output: overBudget \? "" : _kept/);
   assert.match(collectorQml, /property int maxChars: Probe\.MAX_CHARS\.default/);
+});
+
+// --- the cap, review #18018 -------------------------------------------------------
+
+test("BoundedStdio: retains at most the configured budget, per stream, and counts what it drops", () => {
+  // The arithmetic is Model.capStream — pure JS, so it is tested here and
+  // the collector calls the same function.
+  assert.equal(typeof Model.capStream, "function");
+  let seed = 20261212;
+  const rand = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+  for (let trial = 0; trial < 300; trial++) {
+    const maxChars = 1 + Math.floor(rand() * 64);
+    let kept = "";
+    let dropped = 0;
+    let total = 0;
+    let over = false;
+    const chunks = 1 + Math.floor(rand() * 12);
+    for (let i = 0; i < chunks; i++) {
+      const chunk = String.fromCharCode(97 + (trial % 26)).repeat(Math.floor(rand() * 40));
+      total += chunk.length;
+      const r = Model.capStream(kept, chunk, maxChars);
+      kept = r.text;
+      dropped += r.dropped;
+      over = over || r.over;
+      assert.ok(kept.length <= maxChars, `trial ${trial}: retained ${kept.length} past the budget ${maxChars}`);
+    }
+    // exactly the budget's worth is kept, no matter how the burst was chunked
+    assert.equal(kept.length, Math.min(total, maxChars), `trial ${trial}: kept ${kept.length}`);
+    assert.equal(dropped, Math.max(0, total - maxChars), `trial ${trial}: dropped ${dropped}`);
+    assert.equal(over, total > maxChars, `trial ${trial}: over`);
+  }
+  // the boundary: landing exactly on the budget is not over it
+  assert.deepEqual(Model.capStream("abc", "defg", 7), { text: "abcdefg", over: false, dropped: 0 });
+  assert.deepEqual(Model.capStream("abcdefg", "h", 7), { text: "abcdefg", over: true, dropped: 1 });
+  assert.deepEqual(Model.capStream("", "x".repeat(11), 10), { text: "x".repeat(10), over: true, dropped: 1 });
+  assert.deepEqual(Model.capStream(undefined, undefined, 10), { text: "", over: false, dropped: 0 });
+
+  // The collector caps through it, before anything is retained, and reports
+  // the drop to the ledger.
+  assert.match(collectorQml, /var kept = Model\.capStream\(_kept, data, maxChars\)\n {4}_kept = kept\.text\n {4}droppedChars \+= kept\.dropped/);
+  assert.match(collectorQml, /Probe\.noteDropped\(kept\.dropped\)/);
+  assert.match(collectorQml, /property int droppedChars: 0/);
+  // The one running sum in the component is the dropped count: no other
+  // string grows with the stream.
+  assert.deepEqual([...collectorQml.matchAll(/^ *(\w+) \+= .*$/gm)].map((m) => m[1]), ["droppedChars"]);
+  // The ledger is shared with the service: status() reports what was dropped.
+  assert.match(serviceQml, /overBudgetDroppedChars: Probe\.droppedChars\(\)/);
+  // Every stream is capped on its own: a Process that collects stderr gives
+  // it its own budget rather than sharing stdout's.
+  const perProcess = new Map();
+  for (const m of serviceQml.matchAll(/^ {4}(stdout|stderr): BoundedStdio \{[^}]*maxChars: Probe\.MAX_CHARS\.(\w+)/gm)) {
+    const owner = [...serviceQml.slice(0, m.index).matchAll(/^ {2}Process \{\n {4}id: (\w+)\n/gm)].pop()[1];
+    perProcess.set(owner, (perProcess.get(owner) || new Set()).add(m[1] + ":" + m[2]));
+  }
+  for (const [owner, streams] of perProcess) {
+    const names = [...streams].map((s) => s.split(":")[0]);
+    assert.equal(new Set(names).size, names.length, `${owner}: two collectors share a stream`);
+  }
+});
+
+test("Probe.noteDropped: counts what the streams dropped, never negative, and never resets", () => {
+  const before = Probe.droppedChars();
+  Probe.noteDropped(0);
+  Probe.noteDropped(-5);
+  assert.equal(Probe.droppedChars(), before, "nothing real was dropped");
+  Probe.noteDropped(7);
+  Probe.noteDropped(11);
+  assert.equal(Probe.droppedChars(), before + 18);
+});
+
+test("BoundedStdio under the engine: a 200 kB burst leaves the budget retained and the rest counted", { skip: engine.reason }, () => {
+  const out = engine.run(`
+  Process {
+    id: p
+    command: ["/bin/sh", "-c", "yes | head -c 200000; echo warn >&2"]
+    stdout: Plugin.BoundedStdio { id: cOut; proc: p; maxChars: 1000; onBudgetExceeded: root.signals += 1 }
+    stderr: Plugin.BoundedStdio { id: cErr; proc: p; maxChars: 1000; onBudgetExceeded: root.signals += 1 }
+    onExited: function(code) {
+      print("RESULT case=" + root.step + " out=" + cOut.output.length + " held=" + cOut._kept.length
+        + " dropped=" + cOut.droppedChars + " over=" + cOut.overBudget + " signals=" + root.signals
+        + " err=" + JSON.stringify(cErr.output) + " errHeld=" + cErr._kept.length + " ledger=" + Probe.droppedChars())
+      if (root.step === 0) {
+        root.step = 1
+        p.command = ["/bin/sh", "-c", "printf hello-world"]
+        p.running = true
+      } else Qt.quit()
+    }
+  }
+  Component.onCompleted: p.running = true`);
+  // case 0: stdout 200 kB over a 1 kB budget — the collector holds exactly the
+  // budget, the stop is asked for once, and the stream is discarded; stderr
+  // ("warn" and echo's newline) stays within its own budget and is handed
+  // over whole.
+  assert.match(out, /RESULT case=0 out=0 held=1000 dropped=199000 over=true signals=1 err="warn\\n" errHeld=5 ledger=199000/, out);
+  // case 1: the same collector, a new run under budget: clean, whole, and the
+  // ledger keeps what the last run dropped.
+  assert.match(out, /RESULT case=1 out=11 held=11 dropped=0 over=false signals=1 err="" errHeld=0 ledger=199000/, out);
 });
 
 // --- the ledger -------------------------------------------------------------------

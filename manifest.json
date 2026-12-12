@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "gdeyoung.tailfin",
   "name": "Tailfin",
-  "version": "0.7.12",
+  "version": "0.8.0",
   "author": "Greg DeYoung",
   "license": "MIT",
   "description": "Tailscale panel with tabbed layout: connection health, preference toggles, exit nodes with suggestions, Mullvad regions, and a searchable machine list. Forked from Omarchy's first-party omarchy.tailscale (MIT).",
@@ -14,7 +14,7 @@
   },
   "barWidget": {
     "displayName": "Tailfin",
-    "description": "Tabbed Tailscale panel: connection state, health warnings, preference toggles, exit nodes (with suggestions), Mullvad regions, searchable machines, Taildrop, and account switching.",
+    "description": "Tabbed Tailscale panel: connection state with an inline rename, health warnings, preference toggles, exit nodes as a pick-one list (with suggestions), Mullvad regions, searchable machines, and Taildrop.",
     "category": "Network",
     "allowMultiple": false,
     "defaultSection": "right",

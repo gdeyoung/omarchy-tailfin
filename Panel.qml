@@ -33,6 +33,10 @@ Panel {
   readonly property color urgent: bar ? bar.urgent : Color.urgent
   readonly property color dim: Qt.darker(foreground, 1.55)
   readonly property color selectedFill: Qt.alpha(foreground, 0.12)
+  // v0.8.0: the Machines scrollbar already hovered with this name, but it was
+  // never declared, so that binding failed on every hover. The exit-node rows
+  // hover with it too.
+  readonly property color hoverFill: bar ? Style.hoverFillFor(bar.foreground, Color.accent) : "transparent"
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
   readonly property bool hasMullvad: tailscale.mullvadRegions.length > 0
   readonly property var filteredPeers: Model.filterPeers(tailscale.peers, peerQuery)
@@ -46,6 +50,16 @@ Panel {
   }
   readonly property color barIconColor: tailscale.active ? barForeground : Qt.darker(barForeground, 1.55)
   readonly property string toggleHint: tailscale.active ? "Turn Tailscale off" : (tailscale.needsLogin ? "Authorize this device" : "Turn Tailscale on")
+
+  // v0.8.0 (spec T2): the connection showing its inline rename field, by
+  // profile id, and the draft — at panel level, so a row rebuilt by an
+  // accounts refresh can put the same text back (stock 4.6 idiom).
+  property string editingAccountId: ""
+  property string editingDraft: ""
+  readonly property bool renaming: editingAccountId !== ""
+  readonly property bool canRenameConnection: tailscale.installed && tailscale.running
+      && tailscale.accounts.length > 0 && !renaming
+      && tailscale.switchingAccountId === "" && tailscale.renamingAccountId === ""
 
   function heroPhrase() {
     var phrases = [
@@ -159,7 +173,52 @@ Panel {
       else {
         var offset = 1 + (suggestVisible() ? 1 : 0)
         var node = tailscale.tailnetExitNodes[exitNodeIndex - offset]
-        if (node) tailscale.setExitNode(node)
+        if (node) tailscale.chooseExitNode(node)
+      }
+    }
+  }
+
+  // ---- rename the connection (v0.8.0, spec T2) ---------------------------
+  function accountIdExists(id) {
+    for (var i = 0; i < tailscale.accounts.length; i++) {
+      if (String(tailscale.accounts[i].id || "") === String(id || "")) return true
+    }
+    return false
+  }
+
+  function accountById(id) {
+    for (var i = 0; i < tailscale.accounts.length; i++) {
+      if (String(tailscale.accounts[i].id || "") === String(id || "")) return tailscale.accounts[i]
+    }
+    return null
+  }
+
+  // A row starts its own rename (pen, or the row itself with one profile);
+  // this is the keyboard entry — Shift+R on the Connection tab — for the
+  // profile it names. The row then takes the hint from `renaming`.
+  function beginConnectionRename() {
+    if (!canRenameConnection) return
+    var id = tailscale.selectedAccountId
+    if (id === "" && tailscale.accounts.length === 1) id = String(tailscale.accounts[0].id || "")
+    if (id === "" || !accountIdExists(id)) return
+    root.editingDraft = tailscale.accountLabel(accountById(id))
+    root.editingAccountId = id
+  }
+
+  function closeRename() {
+    root.editingAccountId = ""
+    root.editingDraft = ""
+    keyCatcher.forceActiveFocus()
+  }
+
+  Connections {
+    target: tailscale
+    // A refresh that removed the connection being renamed closes the editor;
+    // one that kept it lets the rebuilt row restore the draft.
+    function onAccountsChanged() {
+      if (root.editingAccountId !== "" && !root.accountIdExists(root.editingAccountId)) {
+        root.editingAccountId = ""
+        root.editingDraft = ""
       }
     }
   }
@@ -259,6 +318,7 @@ Panel {
     openFastPoll.running = true
   } else {
     openFastPoll.running = false
+    root.editingAccountId = ""   // an unfinished rename must not survive the panel
   }
 
   // Slow phrase rotation for the hero line (stock has an animation; a timer
@@ -309,7 +369,8 @@ Panel {
     PanelKeyCatcher {
       id: keyCatcher
       anchors.fill: parent
-      blocked: root.copyMenuOpen
+      // the rename field must get Space/Enter/j/k/h/l before the catcher
+      blocked: root.copyMenuOpen || root.renaming
       onMoveRequested: function(dx, dy) {
         if (dx !== 0) root.switchTab(dx)
         else if (dy !== 0 && !root.cursorActive) root.cursorActive = true
@@ -320,6 +381,8 @@ Panel {
       onTabRequested: function(direction) { root.switchPanel(direction) }
       onTextKey: function(t) {
         if (t === "t" || t === "T") tailscale.toggleTailscale()
+        // Shift+R renames the connection on its tab; plain r still refreshes.
+        else if (t === "R" && root.tab === "connection" && root.canRenameConnection) root.beginConnectionRename()
         else if (t === "r" || t === "R") tailscale.refresh()
         else if (t === "c" || t === "C") tailscale.copyPeerIp(root.selectedPeer())
         else if (t === "n" || t === "N") tailscale.copyPeerName(root.selectedPeer())
@@ -378,9 +441,13 @@ Panel {
               fontFamily: root.fontFamily
             }
 
+            // v0.8.0 (spec T1): a failed switch is reported on the tab it
+            // happened on, not only on Connection.
+            StatusLine { }
+
             ActiveExitBanner { }
 
-            // "None" row — direct connection, no exit node            // "None" row — direct connection, no exit node
+            // "None" row — direct connection, no exit node
             ExitNodeRow {
               width: parent.width
               glyph: "󰒃"
@@ -422,7 +489,7 @@ Panel {
                   activeNode: modelData.ExitNode === true
                   settingNode: tailscale.settingExitNodeId === String(modelData.id || "")
                   rowKey: "node-" + index
-                  onChosen: tailscale.setExitNode(modelData)
+                  onChosen: tailscale.chooseExitNode(modelData)
                 }
               }
             }
@@ -476,15 +543,34 @@ Panel {
               }
             }
 
-            Text {
-              textFormat: Text.PlainText
-              visible: tailscale.actionStatus !== "" || tailscale.lastError !== ""
+            StatusLine { }
+
+            // v0.8.0 (spec T2): CONNECTION — the old ACCOUNT block needed two
+            // profiles to show, so with one the row that could host a rename
+            // was never on screen. One profile or more now.
+            Column {
+              id: connectionCol
+              visible: tailscale.installed && tailscale.running && tailscale.accounts.length > 0
               width: parent.width
-              text: tailscale.actionStatus !== "" ? tailscale.actionStatus : tailscale.lastError
-              color: tailscale.lastError !== "" && tailscale.actionStatus === "" ? root.urgent : root.dim
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.bodySmall
-              wrapMode: Text.WordWrap
+              spacing: Style.space(6)
+
+              // compact with one profile: the row under the status line
+              // needs no header (the tab sits near its height cap)
+              PanelSectionHeader {
+                visible: tailscale.accounts.length > 1
+                text: "CONNECTION"
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+              }
+
+              Repeater {
+                model: tailscale.accounts
+                ConnectionRow {
+                  required property var modelData
+                  account: modelData
+                  width: parent.width
+                }
+              }
             }
 
             CursorSurface {
@@ -659,52 +745,6 @@ Panel {
                   hoverEnabled: true
                   cursorShape: Qt.PointingHandCursor
                   onClicked: tailscale.unackAll()
-                }
-              }
-            }
-
-            // Account switcher (only when more than one profile is loaded)
-            Column {
-              visible: tailscale.installed && tailscale.running && tailscale.accounts.length > 1
-              width: parent.width
-              spacing: Style.space(6)
-
-              PanelSectionHeader {
-                text: "ACCOUNT"
-                foreground: root.foreground
-                fontFamily: root.fontFamily
-              }
-
-              Repeater {
-                model: tailscale.accounts
-                Rectangle {
-                  required property var modelData
-                  width: parent.width
-                  height: acctLabel.implicitHeight + Style.space(8)
-                  radius: Style.space(3)
-                  color: modelData.selected ? root.selectedFill : (acctMouse.containsMouse ? root.selectedFill : "transparent")
-
-                  Text {
-                    id: acctLabel
-                    anchors.left: parent.left
-                    anchors.leftMargin: Style.space(6)
-                    anchors.verticalCenter: parent.verticalCenter
-                    textFormat: Text.PlainText
-                    text: String(modelData.account || modelData.nickname || modelData.id)
-                    color: modelData.selected ? root.foreground : root.dim
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.bodySmall
-                    elide: Text.ElideRight
-                    width: parent.width - Style.space(12)
-                  }
-
-                  MouseArea {
-                    id: acctMouse
-                    anchors.fill: parent
-                    hoverEnabled: true
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: if (!modelData.selected) tailscale.switchAccount(modelData.id)
-                  }
                 }
               }
             }
@@ -1149,9 +1189,211 @@ Panel {
     }
   }
 
-  // Active exit-node banner: current node name + master off-switch, shown on
-  // the exitNodes and mullvad tabs so the active node is visible even when its
-  // row is filtered out or scrolled away. Internal ids are per-instance.
+  // v0.8.0 (spec T1): one status line for every tab that runs an action. The
+  // old Text lived on the Connection tab only, and an error read dim for the
+  // 2.2 s it also sat in actionStatus; now it is urgent while it stands.
+  component StatusLine: Text {
+    textFormat: Text.PlainText
+    visible: tailscale.actionStatus !== "" || tailscale.lastError !== ""
+    width: parent.width
+    text: tailscale.actionStatus !== "" ? tailscale.actionStatus : tailscale.lastError
+    color: tailscale.lastError !== "" ? root.urgent : root.dim
+    font.family: root.fontFamily
+    font.pixelSize: Style.font.bodySmall
+    wrapMode: Text.WordWrap
+  }
+
+  // v0.8.0 (spec T2, stock 4.6 AccountRow): one row per Tailscale profile —
+  // the connection. The pen renames it inline (with one profile the row does
+  // too); with several, a click keeps switching profiles. Editing: Enter
+  // saves, Esc and focus loss cancel. The editing state is the panel's
+  // (editingAccountId / editingDraft), so a row rebuilt by an accounts
+  // refresh mid-edit comes back with the same draft.
+  component ConnectionRow: CursorSurface {
+    id: connectionRow
+    property var account: null
+    readonly property string accountId: account ? String(account.id || "") : ""
+    readonly property bool selectedAccount: account && account.selected === true
+    readonly property bool switchingAccount: account && tailscale.switchingAccountId === accountId
+    readonly property bool renaming: account && root.editingAccountId === accountId
+    readonly property bool renameInFlight: account && tailscale.renamingAccountId === accountId
+    readonly property bool hot: connectionMouse.containsMouse
+    // Enter while another change still runs starts nothing: the editor stays.
+    property bool saveRefused: false
+    readonly property string labelText: account ? tailscale.accountLabel(account) : ""
+    readonly property string subText: renaming
+      ? (renameInFlight ? "Saving…"
+        : (saveRefused ? "Another change is still running — press Enter again" : "Enter to save · Esc to cancel"))
+      : (account ? tailscale.accountSubLabel(account) : "")
+
+    current: selectedAccount
+    foreground: root.foreground
+    // selected, hovered or being renamed: the selected fill
+    color: connectionRow.renaming ? root.selectedFill
+         : (connectionRow.selectedAccount || connectionRow.hot ? root.selectedFill : "transparent")
+    hasCursor: connectionRow.hot && !connectionRow.renaming
+    implicitHeight: connectionInner.implicitHeight + Style.spacing.xl
+
+    function beginRename() {
+      if (!account || switchingAccount || renameInFlight || root.renaming) return
+      // Seed the draft with the current label before the row hears `renaming`
+      // (enterRename and a rebuilt row both read it): if the field already
+      // shows that text, no textChanged fires and the draft would stay empty.
+      root.editingDraft = connectionRow.labelText
+      root.editingAccountId = connectionRow.accountId
+    }
+
+    function enterRename() {
+      connectionRow.saveRefused = false
+      renameField.text = root.editingDraft
+      // one turn later: the field's own bindings on `renaming` have settled
+      Qt.callLater(function() {
+        if (!connectionRow.renaming) return
+        renameField.forceActiveFocus()
+        renameField.selectAll()
+      })
+    }
+
+    function finishRename(save) {
+      if (!account || !renaming) return
+      var value = renameField.text.trim()
+      // Cancelled, emptied or unchanged: nothing runs.
+      if (save && value !== "" && value !== connectionRow.labelText) {
+        // The service takes it from here: the field stays, disabled and
+        // "Saving…", until the rename process exits.
+        if (tailscale.renameAccount(connectionRow.accountId, value)) return
+        connectionRow.saveRefused = true
+        return
+      }
+      root.closeRename()
+    }
+
+    onRenamingChanged: if (renaming) connectionRow.enterRename()
+    // the save ended, well or badly: the editor goes with it
+    onRenameInFlightChanged: if (!renameInFlight && connectionRow.renaming) root.closeRename()
+
+    Component.onCompleted: {
+      if (!connectionRow.renaming) return
+      // A delegate rebuilt by an accounts refresh mid-edit comes back with an
+      // empty, unfocused editor; put the panel-level draft back into it, even
+      // when the user had cleared the field on purpose.
+      renameField.text = root.editingDraft
+      Qt.callLater(function() {
+        if (!connectionRow.renaming) return
+        renameField.forceActiveFocus()
+        renameField.selectAll()
+      })
+    }
+
+    // Under the row's content (the pen must stack above it).
+    MouseArea {
+      id: connectionMouse
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onClicked: {
+        if (!connectionRow.account || connectionRow.renaming || connectionRow.switchingAccount || connectionRow.renameInFlight) return
+        // With one profile there is nothing to switch to: the row is the
+        // rename affordance. With several, a click keeps switching profiles.
+        if (tailscale.accounts.length === 1) connectionRow.beginRename()
+        else if (!connectionRow.selectedAccount) tailscale.switchAccount(connectionRow.accountId)
+      }
+    }
+
+    Row {
+      id: connectionInner
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
+      anchors.leftMargin: Style.space(6)
+      anchors.rightMargin: Style.space(4)
+      spacing: Style.space(8)
+
+      Text {
+        id: connectionGlyph
+        textFormat: Text.PlainText
+        text: "󰒓"
+        color: root.dim
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.body
+        width: Style.space(22)
+        horizontalAlignment: Text.AlignHCenter
+        anchors.verticalCenter: parent.verticalCenter
+      }
+
+      Column {
+        // the pen's lane stays reserved, so revealing it does not shove the name
+        width: Math.max(0, parent.width - connectionGlyph.width - renameButton.width - parent.spacing * 2)
+        spacing: Style.space(1)
+        anchors.verticalCenter: parent.verticalCenter
+
+        TextField {
+          id: renameField
+          visible: connectionRow.renaming
+          width: parent.width
+          enabled: !connectionRow.renameInFlight
+          foreground: root.foreground
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.body
+          horizontalPadding: Style.space(4)
+          verticalPadding: Style.space(1)
+          onAccepted: connectionRow.finishRename(true)
+          onTextChanged: root.editingDraft = text
+          // Focus loss cancels — except the one a field disabled for the save
+          // may report, which would hide the "Saving…" state.
+          onActiveFocusChanged: if (!activeFocus && connectionRow.renaming && !connectionRow.renameInFlight) connectionRow.finishRename(false)
+          Keys.onEscapePressed: function(event) {
+            connectionRow.finishRename(false)
+            event.accepted = true
+          }
+        }
+
+        Text {
+          id: nameLabel
+          visible: !connectionRow.renaming
+          width: parent.width
+          textFormat: Text.PlainText
+          text: connectionRow.labelText
+          color: root.foreground
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.body
+          font.bold: connectionRow.selectedAccount
+          elide: Text.ElideRight
+        }
+
+        Text {
+          id: subLabel
+          width: parent.width
+          visible: text !== ""
+          textFormat: Text.PlainText
+          text: connectionRow.subText
+          color: root.dim
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          elide: Text.ElideRight
+        }
+      }
+
+      PanelActionButton {
+        id: renameButton
+        visible: !connectionRow.renaming && !connectionRow.switchingAccount
+        opacity: connectionRow.hot ? 1.0 : 0.0
+        Behavior on opacity { NumberAnimation { duration: Style.duration(120) } }
+        iconText: "󰏫"
+        tooltipText: "Rename connection (Shift+R)"
+        foreground: root.foreground
+        fontFamily: root.fontFamily
+        // Disabled while invisible, so clicks fall through to the row.
+        enabled: connectionRow.hot && !tailscale.busy
+        anchors.verticalCenter: parent.verticalCenter
+        onClicked: connectionRow.beginRename()
+      }
+    }
+  }
+
+  // Active exit-node banner: the current node plus the one explicit way out,
+  // shown on the exitNodes and mullvad tabs so the active node stays visible
+  // even when its row is filtered out or scrolled away.
   component ActiveExitBanner: Rectangle {
     visible: tailscale.currentExitNodeName() !== ""
     width: parent.width
@@ -1169,6 +1411,8 @@ Panel {
       spacing: Style.space(8)
 
       Text {
+        id: bannerDot
+        textFormat: Text.PlainText
         text: "\u25cf"
         color: Color.accent
         font.family: root.fontFamily
@@ -1177,6 +1421,7 @@ Panel {
       }
 
       Text {
+        id: bannerName
         textFormat: Text.PlainText
         text: tailscale.currentExitNodeName()
         color: root.foreground
@@ -1184,18 +1429,49 @@ Panel {
         font.pixelSize: Style.font.bodySmall
         font.bold: true
         elide: Text.ElideRight
-        width: parent.width - Style.space(70)
+        width: Math.max(0, parent.width - bannerDot.width - disconnectButton.width - parent.spacing * 2)
         anchors.verticalCenter: parent.verticalCenter
       }
 
-      ToggleSwitch {
-        checked: true
-        interactive: !tailscale.busy
-        onToggled: tailscale.setExitNodeHost("")
+      // v0.8.0 (spec T1): the banner's always-ON switch becomes an explicit
+      // Disconnect. The banner is itself painted root.selectedFill, so the
+      // button hovers one step up instead of vanishing into it.
+      Rectangle {
+        id: disconnectButton
+        width: disconnectText.implicitWidth + Style.space(16)
+        height: disconnectText.implicitHeight + Style.space(6)
+        radius: Style.cornerRadius
+        color: disconnectMouse.containsMouse ? Qt.alpha(root.foreground, 0.2) : "transparent"
+        border.width: 1
+        border.color: root.dim
+        anchors.verticalCenter: parent.verticalCenter
+
+        Text {
+          id: disconnectText
+          anchors.centerIn: parent
+          textFormat: Text.PlainText
+          text: "Disconnect"
+          color: root.foreground
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.bodySmall
+        }
+
+        MouseArea {
+          id: disconnectMouse
+          anchors.fill: parent
+          hoverEnabled: true
+          cursorShape: Qt.PointingHandCursor
+          enabled: !tailscale.busy
+          onClicked: tailscale.setExitNodeHost("")
+        }
       }
     }
   }
 
+  // v0.8.0 (spec T1): one exit node routes at a time, so the row is a radio,
+  // not a switch. The whole row is the target, and the chosen row is inert —
+  // a radio list has no "off": the banner's Disconnect and "None (direct)"
+  // are the way out. Rows keep the kit's hover and selected borders.
   component ExitNodeRow: CursorSurface {
     id: exitRow
     signal chosen()
@@ -1205,13 +1481,27 @@ Panel {
     property bool activeNode: false
     property bool settingNode: false
     property string rowKey: ""
-    readonly property string actionTooltip: activeNode ? "Disconnect" : "Connect"
+    readonly property string actionTooltip: activeNode ? "Connected" : "Connect"
 
     current: activeNode || settingNode
     foreground: root.foreground
-    fill: Qt.rgba(1, 1, 1, 0.06)
-    currentFill: Qt.rgba(1, 1, 1, 0.12)
+    // the state table: a card at rest, the hover fill, the selected fill
+    color: exitRow.current ? root.selectedFill
+         : (exitNodeMouse.containsMouse ? root.hoverFill : Qt.alpha(root.foreground, 0.06))
+    hasCursor: exitNodeMouse.containsMouse
     implicitHeight: exitInner.implicitHeight + Style.spacing.xl
+
+    // accent stripe on the chosen row
+    Rectangle {
+      visible: exitRow.activeNode
+      anchors.left: parent.left
+      anchors.leftMargin: Style.space(3)
+      anchors.verticalCenter: parent.verticalCenter
+      width: Math.max(2, Style.space(3))
+      height: parent.height * 0.55
+      radius: width / 2
+      color: Color.accent
+    }
 
     Row {
       id: exitInner
@@ -1224,8 +1514,9 @@ Panel {
 
       Text {
         id: exitNodeGlyph
+        textFormat: Text.PlainText
         text: exitRow.glyph
-        color: exitRow.current ? root.foreground : root.dim
+        color: exitRow.current || exitNodeMouse.containsMouse ? root.foreground : root.dim
         font.family: root.fontFamily
         font.pixelSize: Style.font.body
         width: Style.space(22)
@@ -1244,7 +1535,7 @@ Panel {
       }
 
       Column {
-        width: parent.width - Style.space(80)
+        width: Math.max(0, parent.width - exitNodeGlyph.width - exitRadio.width - parent.spacing * 2)
         spacing: Style.space(1)
         anchors.verticalCenter: parent.verticalCenter
 
@@ -1262,38 +1553,41 @@ Panel {
         Text {
           width: parent.width
           visible: text !== ""
-          text: exitRow.detail
+          textFormat: Text.PlainText
+          text: exitRow.settingNode ? "Switching…" : exitRow.detail
           color: root.dim
           font.family: root.fontFamily
           font.pixelSize: Style.font.caption
           elide: Text.ElideRight
         }
       }
+
+      // the radio: filled and accent on the chosen row, empty and dim otherwise
+      Text {
+        id: exitRadio
+        textFormat: Text.PlainText
+        text: exitRow.activeNode ? "󰐾" : "󰄰"
+        color: exitRow.activeNode ? Color.accent : (exitNodeMouse.containsMouse && !exitRow.settingNode ? root.foreground : root.dim)
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.body
+        anchors.verticalCenter: parent.verticalCenter
+        Behavior on color { ColorAnimation { duration: Style.duration(120) } }
+      }
     }
 
-    // State switch: on = this exit node active, off = direct connection.
-    ToggleSwitch {
-      anchors.right: parent.right
-      anchors.rightMargin: Style.space(8)
-      anchors.verticalCenter: parent.verticalCenter
-      checked: exitRow.activeNode
-      busy: exitRow.settingNode
-      interactive: !exitRow.settingNode
-      onToggled: exitRow.chosen()
-    }
-
-    // Clicking the label half of the row also drives the switch (same action).
+    // The whole row is the target. The chosen row has no action (a radio has
+    // no "off"), so a click there is skipped — it never disconnects.
     MouseArea {
       id: exitNodeMouse
-      anchors.left: parent.left
-      width: parent.width * 0.55
+      anchors.fill: parent
       hoverEnabled: true
-      cursorShape: Qt.PointingHandCursor
-      onClicked: exitRow.chosen()
+      cursorShape: exitRow.current ? Qt.ArrowCursor : Qt.PointingHandCursor
+      onClicked: if (!exitRow.activeNode && !exitRow.settingNode) exitRow.chosen()
     }
 
+    // pending: no tooltip, nothing to do
     PanelToolTip {
-      visible: exitNodeMouse.containsMouse
+      visible: exitNodeMouse.containsMouse && !exitRow.settingNode
       text: exitRow.actionTooltip
       fontFamily: root.fontFamily
     }

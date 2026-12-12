@@ -1,7 +1,7 @@
 # Tailfin for Omarchy
 
-One panel for the whole tailnet. Connection state, exit nodes with real on/off
-switches, Mullvad regions, and every machine with Taildrop, SSH, and traffic
+One panel for the whole tailnet. Connection state, exit nodes picked from one
+list, Mullvad regions, and every machine with Taildrop, SSH, and traffic
 counters — a keystroke from the bar, no browser required.
 
 ![Tailfin overview](preview.png)
@@ -16,20 +16,27 @@ means opening a terminal or the web console.
 
 Tailfin is a fork of the stock `omarchy.tailscale` panel that finishes the job:
 
-- **Connection** — hero state with on/off toggle, this-device identity,
-  health warnings you can acknowledge (and re-arm), preference toggles
-  (route-all, accept-dns, shields-up, allow-LAN), and account switching
-- **Exit Nodes** — every tailnet exit node with a slider: on means that node
-  is routing your traffic, off means direct. An active-node banner keeps the
-  current node visible even when its row is filtered out or scrolled away,
-  and Tailscale's suggested node is one row away
-- **Mullvad** — the full region list, searchable, with the same slider
-  treatment (the tab hides itself on tailnets without Mullvad exit nodes)
+- **Connection** — hero state with on/off toggle, this-device identity, the
+  connection row (profile switching, plus an inline rename: the pen, the row
+  itself with one profile, or `Shift+R`), health warnings you can acknowledge
+  (and re-arm), and preference toggles (route-all, accept-dns, shields-up,
+  allow-LAN)
+- **Exit Nodes** — every tailnet exit node in a pick-one list: a radio marks
+  the node that is routing your traffic, the whole row is the click target,
+  and the chosen row is inert — the banner's **Disconnect** button or "None
+  (direct)" is the way out. A failed switch is reported right under the
+  header. The banner keeps the current node visible even when its row is
+  filtered out or scrolled away, and Tailscale's suggested node is one row
+  away
+- **Mullvad** — the full region list, searchable, with a slider per region
+  (the tab hides itself on tailnets without Mullvad exit nodes)
 - **Machines** — the whole peer list with traffic counters, Taildrop send,
   one-click SSH in a foot window, copy menu, and offline peers collapsed
   behind a count
 
-Only the Machines tab scrolls; everything else fits one view.
+Only the Machines tab is a scrolling list. The other tabs fit one view until
+health warnings or extra profiles push them past the panel's height cap —
+then they scroll too.
 
 <details>
 <summary>See the tabs</summary>
@@ -53,17 +60,19 @@ real machine names, IP addresses, or tailnet identifiers.
 ## Keyboard
 
 - `h`/`l` or arrows: switch tabs · `1`–`4`: jump to tab
-- `t` toggle Tailscale · `r` refresh
+- `t` toggle Tailscale · `r` refresh · `Shift+R` rename the connection (Connection tab)
+- In the rename field: Enter saves, Esc cancels, clicking away cancels
 - `c`/`n`/`d` copy selected peer's IP/name/DNS · `s` Taildrop to peer
 - In Machines/Mullvad search: `j`/`k` move, Enter activates, Esc clears
 
 ## Install
 
-**Manual setup — Tailfin reads Tailscale; it does not install or start it.**
-It needs the `tailscale` CLI and the `tailscaled` system service running;
-`wl-copy` is needed for copy actions. On Omarchy the Tailscale entry in the
-Omarchy menu sets all of that up (`omarchy-install-service-tailscale`: installs
-the package, enables `tailscaled`, sets operator mode — one password prompt).
+**Manual setup — Tailfin reads Tailscale; the plugin installs neither.**
+Tailfin needs the `tailscale` CLI and a running `tailscaled`; `wl-copy` is
+needed for copy actions. On Omarchy the Tailscale entry in the Omarchy menu
+sets both up (`omarchy-install-service-tailscale`: installs the package,
+enables `tailscaled`, sets operator mode — one password prompt). The plugin
+itself installs nothing and starts nothing.
 Elsewhere: `sudo pacman -S tailscale && sudo systemctl enable --now tailscaled`.
 
 ```sh
@@ -104,9 +113,10 @@ every command the service runs (`-1` = not run yet, `124`/`137` = killed at
 its deadline, `15`/`9` = stopped by a signal — past its output budget, which
 `overBudgets` counts, or by the 15 s poll watchdog, which logs a line when it
 stops something; `9` is also the kill-after of a deadline whose TERM was
-ignored), the failure, deadline-hit and over-budget counters since load, and
-the deadlines and output budgets themselves; `lastError` is the line the
-panel shows under the hero.
+ignored), the failure, deadline-hit and over-budget counters since load, the
+characters dropped past an output budget (`overBudgetDroppedChars`), and the
+deadlines and output budgets themselves; `lastError` is the line the
+panel shows under the status line.
 
 ## Remove
 
@@ -119,10 +129,62 @@ omarchy plugin enable omarchy.tailscale   # stock panel back
 
 Fork of Omarchy's first-party `omarchy.tailscale` panel (MIT), which remains
 the foundation — Service and Model logic stay close to upstream so fixes flow
-both ways. Tailfin adds the tabs, exit-node sliders, machine actions, Taildrop
-controls, health acknowledgement, and the account switcher.
+both ways. Tailfin adds the tabs, the exit-node list, machine actions, Taildrop
+controls, health acknowledgement, and the connection row (profile switching
+and the inline rename).
 
 ## Changelog
+
+### v0.8.0
+
+- Exit nodes are a pick-one list now, not a set of switches. A row's radio is
+  filled and accent-coloured while that node routes your traffic, the whole
+  row is the click target (it was the left 55 %), and the chosen row is
+  inert: a radio list has no "off", so clicking the active row no longer
+  disconnects it — the banner's explicit **Disconnect** button and "None
+  (direct)" are the way out (the banner carried an always-ON switch). A failed
+  switch is now reported under the header on the Exit Nodes tab itself; the
+  status line lived on the Connection tab only, and an error read dim for the
+  2.2 s it also sat in `actionStatus`. The status line is now urgent while an
+  error stands.
+- Rename the connection inline — the stock 4.6 capability. The ACCOUNT block
+  is CONNECTION, sits under the status line, and shows with one profile or
+  more (it needed two, so with a single profile the row that could host a
+  rename was never on screen). The pen — or the row itself with one profile,
+  or `Shift+R` — opens the field; Enter saves, Esc and focus loss cancel,
+  and an empty or unchanged name runs nothing. It uses the stock's
+  `tailscale set --nickname` plan (switch → rename → switch back for another
+  profile), runs under its own 30 s deadline with both output streams
+  bounded, and needs the operator like every other change: "Access denied"
+  turns into the Authorize row. The editing state lives at the panel, so a row
+  rebuilt by an accounts refresh mid-edit comes back with the same draft.
+- The output budget is now kept before the bytes are retained, per stream —
+  this answers the marketplace review finding on #18018 (Medium, on v0.7.12:
+  "Quickshell appends each chunk before the budget check and keeps buffering
+  while the asynchronous stop takes effect. Please cap stdout and stderr
+  before they enter the collector, or use a streaming parser that retains at
+  most the configured budget."). `BoundedStdio.qml` is now a `SplitParser`
+  that caps stdout and stderr independently as the bytes arrive, keeps at
+  most the configured budget, drops the rest, and counts the dropped
+  characters in `status().probe.overBudgetDroppedChars`; `overBudgets` still
+  counts over-budget runs, and the poll watchdog is untouched — it still
+  stops only the run it was armed over. Measured in the scratch engine: a
+  200,000-byte burst on stdout held 1,000 characters (the budget) and
+  dropped 199,000, with stderr bounded on its own.
+- The Machines scrollbar's hover colour works now: `root.hoverFill` was used
+  but never declared, so that binding failed on every hover.
+- README: the feature list, the keyboard (`Shift+R`) and the IPC probe block
+  follow the panel. The screenshots are still the synthetic mockups from
+  earlier versions — they show the old switch idiom and need regenerating
+  from `docs/panels.html`.
+
+- Tests: `tests/ux-redesign.test.mjs` — the rename plan against a stub
+  `tailscale` (the quoting, the switch back, a hostile nickname), the radio
+  rows, the Disconnect button, the StatusLine placement, the editing
+  contract, the keys, and the release pins; `tests/output-cap.test.mjs` —
+  the collector retains at most its budget on each stream, with a 200 kB
+  burst in the scratch engine; `tests/deadline.test.mjs` — the rename's
+  guards and deadline.
 
 ### v0.7.12
 

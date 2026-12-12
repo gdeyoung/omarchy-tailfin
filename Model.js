@@ -65,6 +65,44 @@ function accountLabel(account) {
   return String(account.id || "Unknown account")
 }
 
+// v0.8.0 (spec T2): the CONNECTION row's caption — the login the label does
+// not already show. A caption repeating the label adds nothing.
+function accountSubLabel(account) {
+  if (!account) return ""
+  var login = String(account.account || "")
+  if (login === "") return ""
+  return accountLabel(account) === login ? "" : login
+}
+
+// v0.8.0 (spec T2, stock 4.6): one shell word. Bare when it is plainly safe,
+// single-quoted otherwise, with any quote inside closed, escaped and reopened.
+function shellQuote(value) {
+  var text = String(value || "")
+  if (/^[A-Za-z0-9_@.,:+-]+$/.test(text)) return text
+  return "'" + text.replace(/'/g, "'\\''") + "'"
+}
+
+// v0.8.0 (spec T2, stock 4.6): the command that renames connection `accountId`
+// to `nickname`, or null when there is nothing to run. `tailscale set` acts on
+// the selected profile, so another profile is switched to, renamed, and the
+// previous one switched back — in one script, so the daemon is never left on
+// the wrong profile, and a failed switch back never masks a failed rename.
+// Pure: tests/ux-redesign.test.mjs runs it against a stub `tailscale`.
+function renamePlan(accountId, selectedId, nickname) {
+  var id = String(accountId || "").trim()
+  var name = String(nickname || "").trim()
+  if (id === "" || name === "") return null
+  var target = String(selectedId || "").trim()
+  if (id === target) {
+    return { command: ["bash", "-c", "tailscale set --nickname=" + shellQuote(name)] }
+  }
+  if (target === "") return null
+  var script = "r=0; s=0; tailscale switch " + shellQuote(id) + " || r=$?; "
+    + "if (( r == 0 )); then tailscale set --nickname=" + shellQuote(name) + " || r=$?; fi; "
+    + "tailscale switch " + shellQuote(target) + " || s=$?; (( r == 0 )) && r=$s; exit $r"
+  return { command: ["bash", "-c", script] }
+}
+
 function loginPlan(needsLogin, authUrl) {
   var url = String(authUrl || "").trim()
   if (needsLogin === true && /^https?:\/\//.test(url)) {
@@ -428,6 +466,27 @@ function appendBounded(text, chunk, maxChars) {
   return { text: current + next, over: false }
 }
 
+// Cap a stream as it arrives (v0.8.0, marketplace review #18018:
+// "cap stdout and stderr before they enter the collector"). BoundedStdio keeps
+// what this returns and nothing else, so it never holds more than `maxChars`
+// whatever the process prints. The part of `chunk` that fits is kept, the rest
+// is dropped and counted: { text, over, dropped }.
+//   - `over` is true once the stream is longer than the budget (landing
+//     exactly on it is not over it) — the owner stops the run on the first such
+//     chunk and discards the stream;
+//   - `dropped` is how many characters this chunk lost, so the ledger can
+//     count every byte that was dropped, once.
+// Unlike appendBounded this keeps a partial chunk; an over-budget stream is
+// discarded whole by its owner, so only "never more than the budget" matters.
+// Pure, so the cap is unit-tested without QML.
+function capStream(text, chunk, maxChars) {
+  var current = String(text || "")
+  var next = String(chunk || "")
+  var room = maxChars - current.length
+  if (next.length <= room) return { text: current + next, over: false, dropped: 0 }
+  return { text: current + next.substring(0, Math.max(0, room)), over: true, dropped: next.length - Math.max(0, room) }
+}
+
 // parsePrefs — tailscale debug prefs (unprivileged on every version probed).
 // Returns the four preference switches the panel exposes plus the active
 // exit node identity. Operator state is NOT here: 1.102.3's prefs carry no
@@ -533,6 +592,9 @@ if (typeof module !== "undefined") {
     displayHostName: displayHostName,
     osIcon: osIcon,
     accountLabel: accountLabel,
+    accountSubLabel: accountSubLabel,
+    shellQuote: shellQuote,
+    renamePlan: renamePlan,
     loginPlan: loginPlan,
     hasFileSharing: hasFileSharing,
     isTaildropTarget: isTaildropTarget,
@@ -549,6 +611,7 @@ if (typeof module !== "undefined") {
     statusRunAction: statusRunAction,
     MAX_EMPTY_STATUS_STREAK: MAX_EMPTY_STATUS_STREAK,
     appendBounded: appendBounded,
+    capStream: capStream,
     parsePrefs: parsePrefs,
     parseSuggest: parseSuggest,
     filterPeers: filterPeers,
