@@ -377,6 +377,7 @@ Item {
     if (!statusProcess.running) {
       refreshing = true
       statusProcess.command = Probe.wrap(Probe.DEADLINE_MS.status, ["tailscale", "status", "--json"])
+      root.statusLaunchGen += 1
       statusProcess.running = true
       launched = true
     }
@@ -389,6 +390,7 @@ Item {
     // end fork
     if (!mullvadExitNodesProcess.running) {
       mullvadExitNodesProcess.command = Probe.wrap(Probe.DEADLINE_MS.exitList, ["tailscale", "exit-node", "list"])
+      root.exitListLaunchGen += 1
       mullvadExitNodesProcess.running = true
       launched = true
     }
@@ -397,6 +399,7 @@ Item {
     if (shouldRefreshAccounts && !accountsProcess.running) {
       _lastAccountsRefreshMs = now
       accountsProcess.command = Probe.wrap(Probe.DEADLINE_MS.accounts, ["tailscale", "switch", "--list", "--json"])
+      root.accountsLaunchGen += 1
       accountsProcess.running = true
       launched = true
     }
@@ -404,7 +407,18 @@ Item {
     // Restarting it every refresh pushes the deadline out ahead of a hung
     // process forever once the refresh interval is shorter than the timeout,
     // and refreshIntervalSec goes down to five seconds.
-    if (launched && !pollWatchdog.running) pollWatchdog.start()
+    if (launched && !pollWatchdog.running) root.armPollWatchdog()
+  }
+
+  // v0.7.12: remember which launches this arming is for. pollWatchdog fires
+  // 15 s after it is armed, whatever is going by then, and at a 5 s refresh
+  // interval that is usually a later, healthy poll: it used to stop that one
+  // instead (exit 15, "Disconnected" until the next tick).
+  function armPollWatchdog() {
+    statusWatchGen = statusLaunchGen
+    exitListWatchGen = exitListLaunchGen
+    accountsWatchGen = accountsLaunchGen
+    pollWatchdog.start()
   }
 
   function elideStatus(text) {
@@ -685,19 +699,54 @@ Item {
     onTriggered: root.refresh()
   }
 
+  // How many times each polled command has been launched, and the launch
+  // pollWatchdog was armed over (see armPollWatchdog).
+  property int statusLaunchGen: 0
+  property int exitListLaunchGen: 0
+  property int accountsLaunchGen: 0
+  property int statusWatchGen: -1
+  property int exitListWatchGen: -1
+  property int accountsWatchGen: -1
+
   Timer {
     // Every poll is skipped while its own process is still running, so one that
     // never exits — tailscale can hang on a network that is coming and going —
     // silently stops the panel refreshing at all, and it stays stopped. Reap
-    // anything still running well inside the refresh interval so the next tick
-    // starts clean.
+    // the runs it was armed over well inside the refresh interval, so the next
+    // tick starts clean.
     id: pollWatchdog
     interval: 15000
     repeat: false
     onTriggered: {
-      if (statusProcess.running) statusProcess.running = false
-      if (mullvadExitNodesProcess.running) mullvadExitNodesProcess.running = false
-      if (accountsProcess.running) accountsProcess.running = false
+      // Only the runs this arming was for. One that began after it was armed
+      // has had no 15 s and is not the run that looked hung: leave it, and
+      // watch it in its own turn.
+      var again = false
+      var verdict = Probe.watchdogVerdict(root.statusWatchGen, root.statusLaunchGen, statusProcess.running)
+      if (verdict === "stop") {
+        console.warn("tailscale", "poll watchdog stopped status")
+        statusProcess.running = false
+      } else if (verdict === "watch") {
+        root.statusWatchGen = root.statusLaunchGen
+        again = true
+      }
+      verdict = Probe.watchdogVerdict(root.exitListWatchGen, root.exitListLaunchGen, mullvadExitNodesProcess.running)
+      if (verdict === "stop") {
+        console.warn("tailscale", "poll watchdog stopped the exit-node list")
+        mullvadExitNodesProcess.running = false
+      } else if (verdict === "watch") {
+        root.exitListWatchGen = root.exitListLaunchGen
+        again = true
+      }
+      verdict = Probe.watchdogVerdict(root.accountsWatchGen, root.accountsLaunchGen, accountsProcess.running)
+      if (verdict === "stop") {
+        console.warn("tailscale", "poll watchdog stopped the account list")
+        accountsProcess.running = false
+      } else if (verdict === "watch") {
+        root.accountsWatchGen = root.accountsLaunchGen
+        again = true
+      }
+      if (again) pollWatchdog.start()
     }
   }
 

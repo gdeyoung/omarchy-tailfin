@@ -97,11 +97,12 @@ access control.
 `exitnode <host|ip|"">`, `ack <warning>`, `unack`, `ssh <host>`,
 `receive <on|off>`. `status` carries a `probe` block: the last exit code of
 every command the service runs (`-1` = not run yet, `124`/`137` = killed at
-its deadline, `15`/`9` = stopped past its output budget — `9` is also the
-kill-after of a deadline whose TERM was ignored; `overBudgets` says which),
-the failure, deadline-hit and over-budget counters since load, and the
-deadlines and output budgets themselves; `lastError` is the line the panel
-shows under the hero.
+its deadline, `15`/`9` = stopped by a signal — past its output budget, which
+`overBudgets` counts, or by the 15 s poll watchdog, which logs a line when it
+stops something; `9` is also the kill-after of a deadline whose TERM was
+ignored), the failure, deadline-hit and over-budget counters since load, and
+the deadlines and output budgets themselves; `lastError` is the line the
+panel shows under the hero.
 
 ## Remove
 
@@ -140,10 +141,18 @@ controls, health acknowledgement, and the account switcher.
   service: a 24 MB `status` flood took the shell's peak resident size from
   101 MB to 316 MB on v0.7.11; v0.7.12 stopped the run 0.8 s after it began
   and peaked at 159 MB, then reported the stop and recovered on the next run.
+- The poll watchdog no longer stops a healthy poll. It is armed when a
+  refresh launches status, the exit-node list or the account list, and fires
+  15 s later; it used to stop whatever was running then, which at a 5 s
+  refresh interval is usually a later poll — exit 15 and "Disconnected" until
+  the next tick (seen on the real bar during this release's live check). It
+  now stops only the runs it was armed over, watches a later run in its own
+  turn, and logs a line whenever it stops something.
 - Tests: `tests/output-cap.test.mjs` — the budgets, every stream the service
   declares is a bounded collector wired to its own Process and probe key, no
   handler reads the engine's unbounded buffer, the login buffers, and the
-  ledger.
+  ledger. `tests/deadline.test.mjs` — the poll watchdog's verdict table and
+  its wiring.
 
 ### v0.7.11
 

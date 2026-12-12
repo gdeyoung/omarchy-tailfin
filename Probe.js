@@ -94,3 +94,15 @@ function script(deadlineMs, scriptPath, args) {
   }
   return wrap(deadlineMs, argv)
 }
+
+// v0.7.12: what pollWatchdog does with a poll when it fires. It is armed for
+// the runs a refresh launched and fires 15 s later, so it must not stop a run
+// that began after it was armed: that one has had no 15 s, and is not the run
+// that looked hung.
+//   "idle"  the poll is not going.
+//   "stop"  it was launched before the watchdog was armed: it has had its 15 s.
+//   "watch" it was launched after: leave it, and watch it in its own turn.
+function watchdogVerdict(armedGen, launchGen, running) {
+  if (!running) return "idle"
+  return armedGen === launchGen ? "stop" : "watch"
+}
