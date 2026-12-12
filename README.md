@@ -116,6 +116,17 @@ controls, health acknowledgement, and the account switcher.
 
 ## Changelog
 
+### v0.7.11
+
+- The chip no longer flips to "Disconnected" when `tailscale status --json`
+  exits cleanly with no output (PR #1 by Jdwoodson). `onExited` can fire
+  before the stdout collector delivers, and the old handler parsed the empty
+  buffer as "not running". An empty run now keeps the last sample and re-polls
+  after 600 ms. The re-poll is capped at three empty runs in a row, so a CLI
+  that stays silent is still reported as disconnected instead of holding a
+  stale "Connected" for good. The kept run is still recorded in the probe
+  ledger (`statusExit`, `failures`).
+
 ### v0.7.10
 
 - Every one-shot command now runs under a hard deadline (`Probe.js`,
